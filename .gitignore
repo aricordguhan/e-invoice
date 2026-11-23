@@ -1,0 +1,10 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Runtime data (database contains hashed credentials and documents)
+data/
+
+node_modules/
+exports/

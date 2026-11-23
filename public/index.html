@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>eDocument Compliance Manager</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="login" class="login hidden">
+    <form id="loginForm" class="login-card">
+      <div class="brand-mark">eD</div>
+      <h1>eDocument Compliance Manager</h1>
+      <p class="muted">Sign in to the cockpit</p>
+      <label>Username<input name="username" autocomplete="username" required value="admin"></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary" type="submit">Sign in</button>
+      <p id="loginError" class="error-text"></p>
+    </form>
+  </div>
+
+  <div id="shell" class="shell hidden">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark sm">eD</span> eDocument Compliance Manager</div>
+      <nav id="nav">
+        <a data-view="dashboard">Dashboard</a>
+        <a data-view="cockpit">eDocument Cockpit</a>
+        <a data-view="upload">Ingest</a>
+        <a data-view="audit">Audit Trail</a>
+        <a data-view="rules">Country Rules</a>
+        <a data-view="admin" data-role="admin">Administration</a>
+      </nav>
+      <div class="user"><span id="whoami"></span><button id="logout" class="btn ghost sm">Sign out</button></div>
+    </header>
+    <main id="main"></main>
+  </div>
+
+  <aside id="drawer" class="drawer hidden" aria-label="Document details">
+    <div class="drawer-inner" id="drawerBody"></div>
+  </aside>
+  <div id="drawerBackdrop" class="backdrop hidden"></div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
