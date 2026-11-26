@@ -1,0 +1,319 @@
+const path = require('node:path');
+const crypto = require('node:crypto');
+const express = require('express');
+const { verifySecret, hashApiKey, findSourceSystemByKey, newApiKey, KEY_SCHEME } = require('./db');
+const { createService, ActionError } = require('./service');
+const { createAuthority } = require('./authority');
+const { listPacks } = require('./countries');
+const { COMMON_RULES } = require('./validation');
+const { checkExcel, XLSX_MIME } = require('./excel');
+
+const LEGACY_EXCEL_TYPES = ['application/vnd.ms-excel', 'application/vnd.ms-excel.sheet.macroenabled.12', 'application/vnd.ms-excel.sheet.binary.macroenabled.12'];
+
+const jwt = require('jsonwebtoken');
+const { createUserRoutes } = require('./users');
+
+const SESSION_HOURS = 8;
+const ROLE_RANK = { viewer: 1, operator: 2, admin: 3 };
+
+// config: the frozen object from loadConfig().
+function createApp({ db, config }) {
+  const { jwtSecret, apiKeyPepper } = config;
+  const svc = createService(db, { authority: createAuthority(config), retryBaseMs: config.worker.retryBaseMs });
+  const app = express();
+  app.disable('x-powered-by');
+
+  // ---- SAP DRC push (validation errors / status from the BTP destination) ----
+  // Registered before the JSON/XML parsers so the body is kept exactly as sent.
+  app.post('/api/v1/drc/push', express.text({ type: () => true, limit: '25mb' }), async (req, res) => {
+    const { pushUser, pushPassword } = config.drc || {};
+    if (!pushUser || !pushPassword) return res.status(503).json({ error: 'DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD' });
+    const m = /^Basic (.+)$/i.exec(req.get('authorization') || '');
+    const given = m ? Buffer.from(m[1], 'base64').toString('utf8') : '';
+    const want = `${pushUser}:${pushPassword}`;
+    const ok = given.length === want.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(want));
+    if (!ok) { res.set('WWW-Authenticate', 'Basic realm="drc-push"'); return res.status(401).json({ error: 'Unauthorized' }); }
+    const body = typeof req.body === 'string' ? req.body : '';
+    try {
+      await svc.recordDrcPush({ body, contentType: req.get('content-type') || null });
+    } catch (e) {
+      console.error('[drc push] could not store message:', e.message);
+    }
+    if (/Envelope/.test(body)) {
+      // Same reply shape as the S/4HANA DcpPushService (RFC-style SOAP): an empty response element.
+      return res.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header/><soapenv:Body><n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style"/></soapenv:Body></soapenv:Envelope>');
+    }
+    return res.json({ ok: true });
+  });
+
+  app.use(express.json({ limit: '25mb' }));
+  app.use(express.text({ type: ['text/csv', 'text/plain', 'application/xml', 'text/xml'], limit: '25mb' }));  app.use((req, res, next) => {
+    res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin' });
+    next();
+  });
+
+  // ---- sessions: JWT (HS256) ----------------------------------------------
+  // The token goes in an httpOnly, SameSite=Strict cookie (browser) or in an
+  // "Authorization: Bearer" header (API clients). Every request re-reads the user
+  // from the database, so a deleted, deactivated or reset user stops working at
+  // once, and a role change applies at once.
+  const COOKIE = 'edoc_session';
+  const TOKEN_TTL = `${SESSION_HOURS}h`;
+  const cookieHeader = (value, maxAge) => `${COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${config.server.cookieSecure ? '; Secure' : ''}`;
+  const tokenFrom = (req) => {
+    const bearer = /^Bearer\s+(\S+)$/i.exec(req.get('authorization') || '');
+    if (bearer) return bearer[1];
+    const cookie = /(?:^|;\s*)edoc_session=([^;]+)/.exec(req.headers.cookie || '');
+    return cookie ? cookie[1] : null;
+  };
+  async function currentUser(req) {
+    const token = tokenFrom(req);
+    if (!token) return { error: 'Not signed in' };
+    let claims;
+    try {
+      claims = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
+    } catch (e) {
+      return { error: e.name === 'TokenExpiredError' ? 'Session expired. Sign in again.' : 'Not signed in' };
+    }
+    const u = await db.prepare('SELECT username, role, active, token_version FROM users WHERE username = ?').get(String(claims.sub || ''));
+    if (!u || !Number(u.active) || Number(u.token_version) !== Number(claims.tv)) return { error: 'Not signed in' };
+    return { user: { username: u.username, role: u.role } };
+  }
+  const requireRole = (role) => async (req, res, next) => {
+    try {
+      const { user, error } = await currentUser(req);
+      if (!user) return res.status(401).json({ error });
+      if (ROLE_RANK[user.role] < ROLE_RANK[role]) return res.status(403).json({ error: `Requires role ${role}` });
+      req.user = user;
+      next();
+    } catch (e) {
+      next(e);
+    }
+  };
+  const viewer = requireRole('viewer');
+  const operator = requireRole('operator');
+  const admin = requireRole('admin');
+
+  // CSRF: state-changing UI calls must carry a custom header, which a
+  // cross-site form post cannot set.
+  app.use('/api', (req, res, next) => {
+    if (req.method === 'GET' || req.path.startsWith('/v1/')) return next();
+    if (req.get('x-requested-with') !== 'edoc-ui') return res.status(403).json({ error: 'Missing X-Requested-With header' });
+    next();
+  });
+
+  const wrap = (fn) => async (req, res) => {
+    try {
+      const out = await fn(req, res);
+      if (out !== undefined && !res.headersSent) res.json(out);
+    } catch (e) {
+      const status = e instanceof ActionError ? e.status : 500;
+      if (status === 500) console.error(e);
+      res.status(status).json({ error: status === 500 ? 'Internal error' : e.message });
+    }
+  };
+
+  // ---- auth ----------------------------------------------------------------
+  app.post('/api/login', wrap(async (req, res) => {
+    const { username, password } = req.body || {};
+    const u = await db.prepare('SELECT * FROM users WHERE username = ?').get(String(username || ''));
+    const valid = Boolean(u) && verifySecret(String(password || ''), u.password_hash);
+    if (!valid || !Number(u.active)) {
+      await svc.audit(null, String(username || '').slice(0, 64), 'LOGIN_FAILED', null, null, null);
+      throw new ActionError('Invalid username or password', 401);
+    }
+    const token = jwt.sign({ username: u.username, role: u.role, tv: Number(u.token_version) }, jwtSecret, {
+      algorithm: 'HS256', subject: u.username, expiresIn: TOKEN_TTL,
+    });
+    await db.prepare('UPDATE users SET last_login_at = ? WHERE username = ?').run(new Date().toISOString(), u.username);
+    res.set('Set-Cookie', cookieHeader(token, SESSION_HOURS * 3600));
+    await svc.audit(null, u.username, 'LOGIN', null, null, null);
+    return { username: u.username, role: u.role, token };
+  }));
+  app.post('/api/logout', (req, res) => {
+    res.set('Set-Cookie', cookieHeader('', 0));
+    res.json({ ok: true });
+  });
+  app.get('/api/me', viewer, (req, res) => res.json(req.user));
+  app.get('/api/health', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+
+  // ---- machine ingestion (real-time API for source ERPs) -------------------
+  // POST /api/v1/documents with header X-API-Key. Body: one document, an array
+  // of documents, CSV (Content-Type: text/csv), or UBL 2.1 XML
+  // (Content-Type: application/xml).
+  const sourceForRequest = async (req) => {
+    const src = await findSourceSystemByKey(db, req.get('x-api-key'), apiKeyPepper);
+    if (!src) throw new ActionError('Invalid, revoked or missing API key', 401);
+    return src;
+  };
+  // Excel (.xlsx) arrives as a raw binary body; only this route reads that type.
+  app.post('/api/v1/documents', express.raw({ type: [XLSX_MIME, ...LEGACY_EXCEL_TYPES], limit: '25mb' }), wrap(async (req, res) => {
+    const src = await sourceForRequest(req);
+    const opts = { sourceSystem: src.id, channel: 'API', actor: `api:${src.id}` };
+    if (req.is(LEGACY_EXCEL_TYPES)) throw new ActionError('Macro-enabled and old .xls files are not accepted. Save the file as .xlsx.', 415);
+    if (req.is(XLSX_MIME)) {
+      if (!Buffer.isBuffer(req.body)) throw new ActionError('Empty Excel body', 400);
+      const check = await checkExcel(req.body);
+      if (!check.ok) {
+        res.status(422).json({ error: 'The Excel file has problems and was not imported.', problems: check.problems });
+        return;
+      }
+      const out = await svc.ingestCsv(check.csv, { ...opts, fileName: 'upload.xlsx' });
+      res.status(out.results.every((r) => r.ok) ? 202 : 207);
+      return out;
+    }
+    const out = await (typeof req.body === 'string' && req.is(['application/xml', 'text/xml'])
+      ? svc.ingestXml(req.body, opts)
+      : typeof req.body === 'string'
+      ? svc.ingestCsv(req.body, opts)
+      : svc.ingest(Array.isArray(req.body?.documents) ? req.body.documents : req.body, opts));
+    res.status(out.results.every((r) => r.ok) ? 202 : 207);
+    return out;
+  }));
+  app.get('/api/v1/documents/:id', wrap(async (req) => {
+    const src = await sourceForRequest(req);
+    const d = await svc.get(req.params.id);
+    if (d.source_system !== src.id) throw new ActionError('Document not found', 404);
+    return { id: d.id, docNumber: d.doc_number, status: d.status, authorityRef: d.authority_ref, validation: d.validation, authorityResponse: d.authority_response };
+  }));
+
+  // ---- UI batch upload -----------------------------------------------------
+  // Excel upload from the Ingest page: raw .xlsx body; source system and file
+  // name come in headers. The file is checked completely before anything is imported.
+  app.post('/api/batches/xlsx', operator, express.raw({ type: [XLSX_MIME, ...LEGACY_EXCEL_TYPES], limit: '25mb' }), wrap(async (req, res) => {
+    if (req.is(LEGACY_EXCEL_TYPES)) throw new ActionError('Macro-enabled and old .xls files are not accepted. Save the file as .xlsx.', 415);
+    if (!Buffer.isBuffer(req.body) || !req.is(XLSX_MIME)) throw new ActionError('Send the file as an .xlsx workbook', 415);
+    let fileName = 'upload.xlsx';
+    try { fileName = decodeURIComponent(req.get('x-file-name') || fileName); } catch { /* keep default */ }
+    const check = await checkExcel(req.body, { fileName });
+    if (!check.ok) {
+      res.status(422).json({ error: 'The Excel file has problems and was not imported.', problems: check.problems });
+      return;
+    }
+    const out = await svc.ingestCsv(check.csv, { sourceSystem: req.get('x-source-system') || null, channel: 'BATCH_UPLOAD', actor: req.user.username, fileName });
+    return { ...out, check: check.summary };
+  }));
+  app.post('/api/batches', operator, wrap((req) => {
+    const { sourceSystem, fileName, format, content } = req.body || {};
+    if (typeof content !== 'string' || !content.trim()) throw new ActionError('File content is empty');
+    const opts = { sourceSystem, channel: 'BATCH_UPLOAD', actor: req.user.username, fileName };
+    if (format === 'csv') return svc.ingestCsv(content, opts);
+    if (format === 'xml') return svc.ingestXml(content, opts);
+    let parsed;
+    try { parsed = JSON.parse(content); } catch { throw new ActionError('File is not valid JSON'); }
+    return svc.ingest(Array.isArray(parsed?.documents) ? parsed.documents : parsed, { ...opts, format: 'json' });
+  }));
+
+  // ---- cockpit -------------------------------------------------------------
+  app.get('/api/documents', viewer, wrap((req) => svc.list(req.query)));
+  app.get('/api/documents/export.csv', viewer, wrap(async (req, res) => {
+    const { rows } = await svc.list({ ...req.query, limit: 1000 });
+    const cols = ['id', 'source_system', 'country', 'company_code', 'doc_type', 'doc_number', 'issue_date', 'currency', 'seller_tax_id', 'seller_name', 'buyer_tax_id', 'buyer_name', 'net_amount', 'tax_amount', 'gross_amount', 'status', 'authority_ref', 'errorCount', 'updated_at'];
+    const cell = (v) => {
+      let s = v == null ? '' : String(v);
+      if (/^[=+\-@]/.test(s)) s = `'${s}`; // spreadsheet formula injection
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="edocuments.csv"' });
+    res.send([cols.join(','), ...rows.map((r) => cols.map((c) => cell(r[c])).join(','))].join('\n'));
+  }));
+  app.get('/api/documents/:id', viewer, wrap((req) => svc.get(req.params.id)));
+  app.get('/api/documents/:id/payload', viewer, wrap(async (req, res) => {
+    const d = await svc.get(req.params.id);
+    if (!d.payload) throw new ActionError('No payload: the document has not passed validation', 404);
+    const ext = d.payload_format === 'xml' ? 'xml' : 'json';
+    res.set({ 'Content-Type': ext === 'xml' ? 'application/xml' : 'application/json', 'Content-Disposition': `attachment; filename="${d.id}.${ext}"` });
+    res.send(d.payload);
+  }));
+  app.put('/api/documents/:id', operator, wrap(async (req) => {
+    await svc.update(req.params.id, req.body, req.user.username);
+    return svc.get(req.params.id);
+  }));
+
+  const ACTIONS = {
+    submit: (id, u) => svc.submit(id, u),
+    revalidate: (id, u) => svc.revalidate(id, u),
+    'apply-fixes': (id, u) => svc.applyFixes(id, u),
+    discard: (id, u, b) => svc.discard(id, u, b.reason),
+    cancel: (id, u, b) => svc.cancel(id, u, b.reason),
+    refresh: (id, u) => svc.refresh(id, u),
+  };
+  app.post('/api/documents/:id/:action', operator, wrap(async (req) => {
+    const fn = ACTIONS[req.params.action];
+    if (!fn) throw new ActionError('Unknown action', 404);
+    await fn(req.params.id, req.user.username, req.body || {});
+    return svc.get(req.params.id);
+  }));
+  app.post('/api/documents-bulk', operator, wrap(async (req) => {
+    const { action, ids, reason } = req.body || {};
+    const fn = ACTIONS[action];
+    if (!fn) throw new ActionError('Unknown action');
+    if (!Array.isArray(ids) || !ids.length) throw new ActionError('No documents selected');
+    const results = [];
+    for (const id of ids.slice(0, 500)) {
+      try { await fn(id, req.user.username, { reason }); results.push({ id, ok: true }); } catch (e) { results.push({ id, ok: false, error: e.message }); }
+    }
+    return { results };
+  }));
+
+  app.get('/api/drc/pushes', viewer, wrap(async () => (await svc.listDrcPushes()).map(({ body, ...p }) => ({ ...p, xml: `/api/drc/pushes/${p.id}/xml` }))));
+  app.get('/api/drc/pushes/:id/xml', viewer, wrap(async (req, res) => { res.type('application/xml').send(await svc.drcPushContent(Number(req.params.id))); }));
+  app.get('/api/dashboard', viewer, wrap(() => svc.dashboard()));
+  app.get('/api/audit', viewer, wrap((req) => svc.auditLog(req.query)));
+  app.get('/api/countries', viewer, (req, res) => res.json({ common: COMMON_RULES, packs: listPacks() }));
+
+  // ---- administration ------------------------------------------------------
+  // The plain key is returned only in the response that creates it; only its
+  // hash is stored. Keys of systems managed by .env cannot be changed here.
+  app.get('/api/source-systems', viewer, wrap(() => db.prepare(`SELECT id, name, erp_type, auto_submit, active, created_at, key_status, key_updated_at,
+      managed_by_env, key_hash_scheme <> '${KEY_SCHEME}' AS legacy_hash FROM source_systems ORDER BY id`).all()));
+  app.post('/api/source-systems', admin, wrap(async (req) => {
+    const { id, name, erpType, autoSubmit = true } = req.body || {};
+    if (!/^[A-Z0-9_-]{2,40}$/.test(id || '')) throw new ActionError('ID must be 2-40 characters: A-Z, 0-9, "-" or "_"');
+    if (!name || !erpType) throw new ActionError('Name and ERP type are required');
+    if (await db.prepare('SELECT 1 FROM source_systems WHERE id = ?').get(id)) throw new ActionError('Source system already exists', 409);
+    const key = newApiKey();
+    const now = new Date().toISOString();
+    await db.prepare("INSERT INTO source_systems (id, name, erp_type, api_key_hash, auto_submit, active, created_at, key_hash_scheme, key_status, key_updated_at, managed_by_env) VALUES (?,?,?,?,?,1,?,?,'active',?,0)")
+      .run(id, name, erpType, hashApiKey(key, apiKeyPepper), autoSubmit ? 1 : 0, now, KEY_SCHEME, now);
+    await svc.audit(null, req.user.username, 'SOURCE_SYSTEM_CREATED', null, null, { id });
+    return { id, apiKey: key };
+  }));
+  const uiManagedSource = async (id) => {
+    const s = await db.prepare('SELECT * FROM source_systems WHERE id = ?').get(id);
+    if (!s) throw new ActionError('Not found', 404);
+    if (s.managed_by_env) throw new ActionError(`The API key of ${id} is managed by .env; change it there and restart`, 409);
+    return s;
+  };
+  app.post('/api/source-systems/:id/rotate-key', admin, wrap(async (req) => {
+    const s = await uiManagedSource(req.params.id);
+    const key = newApiKey();
+    await db.prepare("UPDATE source_systems SET api_key_hash = ?, key_hash_scheme = ?, key_status = 'active', key_updated_at = ? WHERE id = ?")
+      .run(hashApiKey(key, apiKeyPepper), KEY_SCHEME, new Date().toISOString(), s.id);
+    await svc.audit(null, req.user.username, 'API_KEY_ROTATED', null, null, { id: s.id });
+    return { id: s.id, apiKey: key };
+  }));
+  app.post('/api/source-systems/:id/revoke-key', admin, wrap(async (req) => {
+    const s = await uiManagedSource(req.params.id);
+    await db.prepare("UPDATE source_systems SET key_status = 'revoked', key_updated_at = ? WHERE id = ?").run(new Date().toISOString(), s.id);
+    await svc.audit(null, req.user.username, 'API_KEY_REVOKED', null, null, { id: s.id });
+    return { ok: true };
+  }));
+  app.patch('/api/source-systems/:id', admin, wrap(async (req) => {
+    const s = await db.prepare('SELECT * FROM source_systems WHERE id = ?').get(req.params.id);
+    if (!s) throw new ActionError('Not found', 404);
+    const { autoSubmit, active } = req.body || {};
+    await db.prepare('UPDATE source_systems SET auto_submit = ?, active = ? WHERE id = ?')
+      .run(autoSubmit === undefined ? s.auto_submit : autoSubmit ? 1 : 0, active === undefined ? s.active : active ? 1 : 0, s.id);
+    await svc.audit(null, req.user.username, 'SOURCE_SYSTEM_UPDATED', null, null, { id: s.id, autoSubmit, active });
+    return { ok: true };
+  }));
+  createUserRoutes({ app, db, svc, wrap, admin });
+
+  app.use(express.static(path.join(__dirname, '..', '..', 'frontend')));
+  app.use('/samples', express.static(path.join(__dirname, '..', 'samples')));
+
+  return { app, svc };
+}
+
+module.exports = { createApp };

@@ -1,0 +1,216 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<n0:StandardBusinessDocument xmlns:n0="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader" xmlns:prx="urn:sap.com:proxy:LCX:/1SAI/TASC0206513E67713C171CE:920" xmlns:n1="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:n2="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" xmlns:n3="urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2" xmlns:n4="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2">
+<n0:StandardBusinessDocumentHeader>
+<n0:HeaderVersion>1.0</n0:HeaderVersion>
+<n0:Sender>
+<n0:Identifier Authority="iso6523-actorid-upis">0235:1000304962</n0:Identifier>
+</n0:Sender>
+<n0:Receiver>
+<n0:Identifier Authority="iso6523-actorid-upis">0235:1000304962</n0:Identifier>
+</n0:Receiver>
+<n0:DocumentIdentification>
+<n0:Standard>urn:oasis:names:specification:ubl:schema:xsd:Invoice-2</n0:Standard>
+<n0:TypeVersion>2.1</n0:TypeVersion>
+<n0:InstanceIdentifier>FA163EBAAC4A1FE1B9FE6D042E877CCB</n0:InstanceIdentifier>
+<n0:Type>Invoice</n0:Type>
+<n0:CreationDateAndTime>2026-11-24T10:41:28Z</n0:CreationDateAndTime>
+</n0:DocumentIdentification>
+<n0:BusinessScope>
+<n0:Scope>
+<n0:Type>DOCUMENTID</n0:Type>
+<n0:InstanceIdentifier>urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1</n0:InstanceIdentifier>
+</n0:Scope>
+<n0:Scope>
+<n0:Type>PROCESSID</n0:Type>
+<n0:InstanceIdentifier/>
+</n0:Scope>
+</n0:BusinessScope>
+</n0:StandardBusinessDocumentHeader>
+<n4:Invoice>
+<n2:CustomizationID>urn:peppol:pint:billing-1@ae-1</n2:CustomizationID>
+<n2:ProfileID>urn:peppol:bis:billing</n2:ProfileID>
+<n2:ProfileExecutionID>00000000</n2:ProfileExecutionID>
+<n2:ID>EXT_0090000009</n2:ID>
+<n2:IssueDate>2026-11-24</n2:IssueDate>
+<n2:IssueTime>10:39:57</n2:IssueTime>
+<n2:DueDate>2026-12-09</n2:DueDate>
+<n2:InvoiceTypeCode>380</n2:InvoiceTypeCode>
+<n2:DocumentCurrencyCode>AED</n2:DocumentCurrencyCode>
+<n1:OrderReference>
+<n2:ID>TEST DRC</n2:ID>
+<n2:SalesOrderID>0000000011</n2:SalesOrderID>
+</n1:OrderReference>
+<n1:BillingReference>
+<n1:InvoiceDocumentReference>
+<n2:ID>1000000009</n2:ID>
+<n2:IssueDate>2026-11-24</n2:IssueDate>
+</n1:InvoiceDocumentReference>
+</n1:BillingReference>
+<n1:AccountingSupplierParty>
+<n1:Party>
+<n2:EndpointID schemeID="0235">1000304962</n2:EndpointID>
+<n1:PartyName>
+<n2:Name>Nia Limited </n2:Name>
+</n1:PartyName>
+<n1:PostalAddress>
+<n2:StreetName>No. 27, Street 112, JAFZA South</n2:StreetName>
+<n2:CityName>Dubai </n2:CityName>
+<n2:CountrySubentity>DXB</n2:CountrySubentity>
+<n1:Country>
+<n2:IdentificationCode>AE</n2:IdentificationCode>
+</n1:Country>
+</n1:PostalAddress>
+<n1:PartyTaxScheme>
+<n2:CompanyID>100314157700003</n2:CompanyID>
+<n1:TaxScheme>
+<n2:ID>VAT</n2:ID>
+</n1:TaxScheme>
+</n1:PartyTaxScheme>
+<n1:PartyLegalEntity>
+<n2:RegistrationName>Nia Limited </n2:RegistrationName>
+<n2:CompanyID schemeAgencyID="TL" schemeAgencyName="Department of Economic Development - Dubai">18562312</n2:CompanyID>
+</n1:PartyLegalEntity>
+<n1:Contact>
+<n2:Name>Nia Limited </n2:Name>
+</n1:Contact>
+</n1:Party>
+</n1:AccountingSupplierParty>
+<n1:AccountingCustomerParty>
+<n1:Party>
+<n2:EndpointID schemeID="0235">1000304962</n2:EndpointID>
+<n1:PartyName>
+<n2:Name>Gulf Trading LLC </n2:Name>
+</n1:PartyName>
+<n1:PostalAddress>
+<n2:StreetName>Sheikh Zayed Road, Tower A</n2:StreetName>
+<n2:CityName>Dubai </n2:CityName>
+<n2:CountrySubentity>DXB</n2:CountrySubentity>
+<n1:Country>
+<n2:IdentificationCode>AE</n2:IdentificationCode>
+</n1:Country>
+</n1:PostalAddress>
+<n1:PartyTaxScheme>
+<n2:CompanyID>100123456789003</n2:CompanyID>
+<n1:TaxScheme>
+<n2:ID>VAT</n2:ID>
+</n1:TaxScheme>
+</n1:PartyTaxScheme>
+<n1:PartyLegalEntity>
+<n2:RegistrationName>Gulf Trading LLC </n2:RegistrationName>
+</n1:PartyLegalEntity>
+</n1:Party>
+</n1:AccountingCustomerParty>
+<n1:Delivery>
+<n2:ActualDeliveryDate>2026-11-24</n2:ActualDeliveryDate>
+<n1:DeliveryLocation>
+<n2:ID>100123456789003</n2:ID>
+<n1:Address>
+<n2:StreetName>Sheikh Zayed Road, Tower A</n2:StreetName>
+<n2:CityName>Dubai </n2:CityName>
+<n2:CountrySubentity>DXB</n2:CountrySubentity>
+<n1:Country>
+<n2:IdentificationCode>AE</n2:IdentificationCode>
+</n1:Country>
+</n1:Address>
+</n1:DeliveryLocation>
+<n1:DeliveryParty>
+<n1:PartyIdentification>
+<n2:ID>100123456789003</n2:ID>
+</n1:PartyIdentification>
+<n1:PartyName>
+<n2:Name>Gulf Trading LLC </n2:Name>
+</n1:PartyName>
+</n1:DeliveryParty>
+<n1:DeliveryTerms>
+<n2:ID schemeID="incoterms">CFR Dubai</n2:ID>
+</n1:DeliveryTerms>
+</n1:Delivery>
+<n1:PaymentMeans>
+<n2:PaymentMeansCode>20</n2:PaymentMeansCode>
+<n2:PaymentID>EXT_0090000009</n2:PaymentID>
+<n1:PayeeFinancialAccount>
+<n2:ID>AE301221234567890654322</n2:ID>
+<n1:FinancialInstitutionBranch>
+<n2:ID>EBILAEAD</n2:ID>
+</n1:FinancialInstitutionBranch>
+</n1:PayeeFinancialAccount>
+</n1:PaymentMeans>
+<n1:PaymentMeans>
+<n2:PaymentMeansCode>20</n2:PaymentMeansCode>
+<n2:PaymentID>EXT_0090000009</n2:PaymentID>
+<n1:PayeeFinancialAccount>
+<n2:ID>AE401301234567890654325</n2:ID>
+<n1:FinancialInstitutionBranch>
+<n2:ID>BOMLAEAD</n2:ID>
+</n1:FinancialInstitutionBranch>
+</n1:PayeeFinancialAccount>
+</n1:PaymentMeans>
+<n1:PaymentMeans>
+<n2:PaymentMeansCode>20</n2:PaymentMeansCode>
+<n2:PaymentID>EXT_0090000009</n2:PaymentID>
+<n1:PayeeFinancialAccount>
+<n2:ID>AE031221234567890654323</n2:ID>
+<n1:FinancialInstitutionBranch>
+<n2:ID>EBILAEAD</n2:ID>
+</n1:FinancialInstitutionBranch>
+</n1:PayeeFinancialAccount>
+</n1:PaymentMeans>
+<n1:PaymentTerms>
+<n2:Note>Up to 12/09/2026 without deduction. </n2:Note>
+</n1:PaymentTerms>
+<n1:TaxTotal>
+<n2:TaxAmount currencyID="AED">125.00</n2:TaxAmount>
+<n1:TaxSubtotal>
+<n2:TaxableAmount currencyID="AED">2500.00</n2:TaxableAmount>
+<n2:TaxAmount currencyID="AED">125.00</n2:TaxAmount>
+<n1:TaxCategory>
+<n2:ID>S</n2:ID>
+<n2:Percent>5.00</n2:Percent>
+<n1:TaxScheme>
+<n2:ID>VAT</n2:ID>
+</n1:TaxScheme>
+</n1:TaxCategory>
+</n1:TaxSubtotal>
+</n1:TaxTotal>
+<n1:LegalMonetaryTotal>
+<n2:LineExtensionAmount currencyID="AED">2500.00</n2:LineExtensionAmount>
+<n2:TaxExclusiveAmount currencyID="AED">2500.00</n2:TaxExclusiveAmount>
+<n2:TaxInclusiveAmount currencyID="AED">2625.00</n2:TaxInclusiveAmount>
+<n2:PayableAmount currencyID="AED">2625.00</n2:PayableAmount>
+</n1:LegalMonetaryTotal>
+<n1:InvoiceLine>
+<n2:ID>000010</n2:ID>
+<n2:InvoicedQuantity unitCode="EA">5.000</n2:InvoicedQuantity>
+<n2:LineExtensionAmount currencyID="AED">2500.00</n2:LineExtensionAmount>
+<n1:Item>
+<n2:Description>outdoor unit</n2:Description>
+<n2:Name>outdoor unit</n2:Name>
+<n1:SellersItemIdentification>
+<n2:ID>000000000000000002</n2:ID>
+</n1:SellersItemIdentification>
+<n1:ClassifiedTaxCategory>
+<n2:ID>S</n2:ID>
+<n2:Percent>5.00</n2:Percent>
+<n1:TaxScheme>
+<n2:ID>VAT</n2:ID>
+</n1:TaxScheme>
+</n1:ClassifiedTaxCategory>
+</n1:Item>
+<n1:Price>
+<n2:PriceAmount currencyID="AED">500.00</n2:PriceAmount>
+<n2:BaseQuantity unitCode="EA">1.000</n2:BaseQuantity>
+<n1:AllowanceCharge>
+<n2:ChargeIndicator>false</n2:ChargeIndicator>
+<n2:Amount currencyID="AED">0.00</n2:Amount>
+<n2:BaseAmount currencyID="AED">500.00</n2:BaseAmount>
+</n1:AllowanceCharge>
+</n1:Price>
+<n1:ItemPriceExtension>
+<n2:Amount currencyID="AED">2625.00 </n2:Amount>
+<n1:TaxTotal>
+<n2:TaxAmount currencyID="AED">125.00 </n2:TaxAmount>
+</n1:TaxTotal>
+</n1:ItemPriceExtension>
+</n1:InvoiceLine>
+</n4:Invoice>
+</n0:StandardBusinessDocument>

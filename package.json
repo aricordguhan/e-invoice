@@ -1,22 +1,24 @@
 {
   "name": "edoc-compliance-manager",
   "version": "1.1.0",
+  "private": true,
   "description": "External document compliance manager: ingest invoices from any ERP, validate per country, submit to tax authorities, and monitor them in an eDocument cockpit.",
-  "main": "src/server.js",
   "type": "commonjs",
   "engines": {
     "node": ">=22.13"
   },
+  "workspaces": [
+    "backend"
+  ],
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
-    "test": "node --test test/*.test.js",
-    "samples:make": "node scripts/make-samples.js",
-    "samples:load": "node scripts/load-samples.js",
-    "drc": "node scripts/drc-check.js"
-  },
-  "dependencies": {
-    "dotenv": "^17.4.2",
-    "express": "^4.21.2"
+    "dev": "npm run dev -w backend",
+    "start": "npm run start -w backend",
+    "test": "npm run test -w backend",
+    "samples:make": "npm run samples:make -w backend",
+    "samples:load": "npm run samples:load -w backend",
+    "drc": "npm run drc -w backend",
+    "db:check": "npm run db:check -w backend",
+    "drc:replay": "npm run drc:replay -w backend",
+    "template:make": "npm run template:make -w backend"
   }
 }

@@ -1,0 +1,29 @@
+{
+  "name": "edoc-compliance-manager-backend",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Express API, database, validation, country rules and tax-authority connectors for the eDocument Compliance Manager.",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js",
+    "samples:make": "node scripts/make-samples.js",
+    "samples:load": "node scripts/load-samples.js",
+    "drc": "node scripts/drc-check.js",
+    "db:check": "node scripts/db-check.js",
+    "drc:replay": "node scripts/drc-replay.js",
+    "template:make": "node scripts/make-template.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "exceljs": "^4.4.0",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.3",
+    "mysql2": "^3.11.3"
+  }
+}

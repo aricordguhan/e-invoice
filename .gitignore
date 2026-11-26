@@ -8,3 +8,6 @@ data/
 
 node_modules/
 exports/
+
+# DRC client certificate and private key
+certs/

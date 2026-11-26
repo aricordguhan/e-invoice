@@ -1,0 +1,51 @@
+{
+  "documents": [
+    {
+      "sourceDocId": "NIA-EXT-0001",
+      "country": "AE",
+      "companyCode": "N001",
+      "docType": "INV",
+      "docNumber": "NIA-EXT-TEST-0001",
+      "issueDate": "2026-11-24",
+      "issueTime": "10:00:00",
+      "dueDate": "2026-12-24",
+      "currency": "AED",
+      "customizationId": "urn:peppol:pint:billing-1@ae-1",
+      "profileId": "urn:peppol:bis:billing",
+      "transactionType": "00000000",
+      "seller": {
+        "name": "Nia Limited (TEST)",
+        "taxId": "100314157700003",
+        "endpointId": "1000304962",
+        "legalId": "18562312",
+        "legalIdType": "TL",
+        "legalAuthority": "Department of Economic Development - Dubai",
+        "address": { "line1": "Test address, Sheikh Zayed Road", "city": "Dubai", "state": "DXB", "country": "AE" }
+      },
+      "buyer": {
+        "name": "Nia Limited (TEST)",
+        "taxId": "100314157700003",
+        "endpointId": "1000304962",
+        "legalId": "18562312",
+        "legalIdType": "TL",
+        "legalAuthority": "Department of Economic Development - Dubai",
+        "address": { "line1": "Test address, Sheikh Zayed Road", "city": "Dubai", "state": "DXB", "country": "AE" }
+      },
+      "payment": { "meansCode": "30", "iban": "AE070331234567890123456", "bic": "TESTAEAD" },
+      "lines": [
+        {
+          "description": "External upload connectivity test (service)",
+          "itemCode": "TEST-SVC",
+          "quantity": 1,
+          "unit": "C62",
+          "unitPrice": 100,
+          "taxRate": 5,
+          "vatCategory": "S",
+          "declaredTaxAmount": 5,
+          "isService": true
+        }
+      ],
+      "declaredTotals": { "net": 100, "tax": 5, "gross": 105, "payable": 105 }
+    }
+  ]
+}

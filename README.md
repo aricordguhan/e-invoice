@@ -16,7 +16,7 @@ public standards (UBL 2.1, Peppol, national e-invoicing rules), not a copy.
 Requires Node.js 22.13 or later. It uses the built-in `node:sqlite`, so there are no native dependencies.
 
 ```bash
-npm install
+npm install                   # installs every workspace (backend)
 cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 # edit .env (see below), then:
 npm start                   # http://127.0.0.1:3000
@@ -25,7 +25,7 @@ npm test                    # tests use their own throwaway settings, never .env
 
 ### Settings live in `.env`
 
-All settings and secrets are read once at startup by `src/config.js`, from
+All settings and secrets are read once at startup by `backend/src/config.js`, from
 `.env` in the project folder. Real environment variables override `.env`.
 `.env.example` lists every variable with a one-line description.
 
@@ -33,7 +33,7 @@ You must set these before the app will start:
 
 | Variable | When | What |
 | --- | --- | --- |
-| `SESSION_SECRET` | always | Signs login cookies. At least 32 characters. |
+| `JWT_SECRET` | always | Signs the sign-in tokens (JWT, HS256). At least 32 characters. Changing it signs every user out. |
 | `API_KEY_PEPPER` | always | Server-side secret used when hashing API keys. At least 32 characters. Changing it invalidates every API key. |
 | `ADMIN_INITIAL_PASSWORD` | first start only (empty user table) | Password for the first admin user (`ADMIN_USERNAME`, default `admin`). At least 12 characters. |
 | `API_KEY_SAP_S4_PROD`, `API_KEY_ORACLE_EBS`, `API_KEY_DYNAMICS_365` | optional | API keys for those source systems. Leave empty to not create the system. |
@@ -44,11 +44,15 @@ variable. The startup log lists which variables are set, never their values.
 ### Generating secrets
 
 ```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
 ```
 
-Run it once for each secret (`SESSION_SECRET`, `API_KEY_PEPPER`, and each
+Run it once for each secret (`JWT_SECRET`, `API_KEY_PEPPER`, and each
 `API_KEY_*`). Never reuse a value, and never commit `.env` (it is in `.gitignore`).
+
+**Upgrading from 1.x:** add `JWT_SECRET` to `.env` before starting. `SESSION_SECRET` is no longer used and can be removed. Everyone is signed out once, as expected.
+
+The template is `.env.example`: copy it to `.env` and fill in the values.
 
 ### API keys
 
@@ -64,16 +68,32 @@ Run it once for each secret (`SESSION_SECRET`, `API_KEY_PEPPER`, and each
 ### Loading the samples
 
 ```bash
-npm run samples:make     # regenerate samples/ with current dates (optional)
-npm run samples:load     # ingest samples/invoices.json and .csv; then npm start
+npm run samples:make     # regenerate backend/samples/ with current dates (optional)
+npm run samples:load     # ingest backend/samples/invoices.json and .csv; then npm start
+npm run template:make    # regenerate backend/samples/invoices-template.xlsx (the Excel layout)
 ```
 
 ## Features
 
 **Ingestion**
 - Real-time REST API per source system (`POST /api/v1/documents`, `X-API-Key`). It accepts one document, an array, `{"documents": [...]}`, CSV, or UBL 2.1 XML (`Content-Type: application/xml`).
-- Batch upload of JSON, CSV or XML in the UI, with a per-document result report.
+- Batch upload of JSON, CSV, XML or Excel (.xlsx) in the UI, with a per-document result report.
+- Excel is checked completely before anything is imported (see *Excel upload*).
 - Re-sending a document that hasn't reached the authority replaces it. Re-sending one that has is refused as a duplicate.
+
+**Excel upload (.xlsx)**
+
+Upload an Excel workbook on *Ingest → Batch upload*, or post it to
+`POST /api/v1/documents` with `Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`.
+Download the layout from `/samples/invoices-template.xlsx`.
+
+- **Same columns as the CSV**, one row per invoice line. Rows with the same document number form one invoice.
+- **The whole file is checked first.** Either you get one green line (`File is OK: N invoices, M lines`) and the file is imported through the normal path (validation, cockpit, audit and DRC sending are unchanged), or you get a red list of every problem, with the sheet, row, column, the value found and what to do. The API returns the same list as JSON with HTTP 422, and nothing is imported.
+- **Checked:** unknown or missing columns, duplicate column names, empty required cells, text IDs stored as numbers or in scientific notation (TRNs, TINs, document numbers keep their leading zeros), dates (Excel date values and `YYYY-MM-DD` text), plain numbers, duplicate document numbers and invoice header values that differ between lines, UAE seller TRNs of 15 digits (spaces are removed).
+- **Formula results** are used; a formula that shows an Excel error is reported.
+- **Amounts** are rounded to 2 decimals.
+- **Limits:** 25 MB and 10,000 invoice lines per file. Only .xlsx is accepted: macro-enabled (.xlsm) and old (.xls) files are refused.
+- Generate the template with `npm run template:make`; it is built from the same column list the checker uses.
 
 **XML (UBL 2.1) ingestion**
 
@@ -87,12 +107,12 @@ to the canonical model and validated like JSON or CSV.
 - **Document type:** `CreditNote` → CRN and `DebitNote` → DBN. An `Invoice` with type code 381 or 383 (the ZATCA style) → CRN or DBN.
 - **Mapped fields:** ID, IssueDate, currency, CustomizationID/ProfileID, TaxCurrencyCode with the VAT in that currency, BillingReference, both parties (legal name, VAT ID, address), and lines (quantity and unit, price ÷ base quantity, line allowances as discount, VAT category and rate, item code, line VAT). The declared totals come from `LegalMonetaryTotal` and `TaxTotal`.
 - **Not mapped:** document-level allowances and charges, prepaid amounts and attachments. `companyCode` is not part of UBL, so it stays empty.
-- The XML reader (`src/xml-import.js`) has no dependencies and refuses `DOCTYPE` declarations, so entity-expansion (XXE) attacks are not possible.
-- Try it with `samples/invoices.xml`, which has one UAE and one German invoice written by the app's own builders.
+- The XML reader (`backend/src/xml-import.js`) has no dependencies and refuses `DOCTYPE` declarations, so entity-expansion (XXE) attacks are not possible.
+- Try it with `backend/samples/invoices.xml`, which has one UAE and one German invoice written by the app's own builders.
 
 **Pre-submission validation**
 - Common rules: mandatory fields, dates, document types, line arithmetic, ERP totals compared with recalculated totals, and the tax rate allowed in the country.
-- Country packs (`src/countries/`):
+- Country packs (`backend/src/countries/`):
 
 | Country | Scheme | Output | Key checks |
 | --- | --- | --- | --- |
@@ -118,7 +138,18 @@ to the canonical model and validated like JSON or CSV.
 - Auto-submit can be switched on or off per source system. A background worker submits documents and polls the authority, retrying connection errors 3 times (`RETRY_BASE_MS`, doubling each time).
 - Append-only audit trail, enforced by database triggers.
 - Roles: `viewer` (read only), `operator` (process documents) and `admin` (source systems, API keys, users).
-- Signed HttpOnly session cookies, a CSRF header check, peppered API-key hashes, and CSV export protected against formula injection.
+- Sign-in with a JWT (HS256, 8 hours) in an HttpOnly, SameSite=Strict cookie, or `Authorization: Bearer` for API clients. Every request re-checks the user in the database, so a deactivated, deleted or reset user is signed out at once. A CSRF header check, peppered API-key hashes, and CSV export protected against formula injection.
+
+**User management (Administration → Users, admin only)**
+- List users (username, role, active, created, last sign-in), add a user, change a role, activate or deactivate, reset a password, delete.
+- Passwords: at least 12 characters, stored only as scrypt salted hashes. Existing shorter passwords keep working until they are reset.
+- An admin cannot delete, demote or deactivate their own account, and the last active admin can never be removed or demoted.
+- Every change is written to the audit trail (`USER_CREATED`, `USER_ROLE_CHANGED`, `USER_ACTIVATED`, `USER_DEACTIVATED`, `USER_PASSWORD_RESET`, `USER_DELETED`, `LOGIN_FAILED`).
+- Every route checks the admin role on the server; the page is only a convenience.
+- Existing databases are upgraded at startup: the `users` table gets `active`, `token_version`, `last_login_at` and `updated_at`, on both SQLite and MySQL.
+
+**Theme**
+- Light and dark mode. The sun/moon button in the top bar (and on the sign-in page) switches between them. By default the theme follows the system setting; the choice is remembered in this browser.
 
 ## UAE pack (Peppol PINT AE)
 
@@ -127,7 +158,7 @@ Service Provider) → buyer's ASP → buyer, with both ASPs reporting the tax da
 to the FTA. This app is corner 1, so its UAE "authority" connector is your ASP,
 not the FTA.
 
-All identifiers, codes and rates are in **`src/countries/ae-config.js`**. That
+All identifiers, codes and rates are in **`backend/src/countries/ae-config.js`**. That
 file is marked *confirm against the current PINT AE specification*: check it with
 your ASP before going live. The defaults are:
 
@@ -208,7 +239,7 @@ connector settings in `.env` are `UAE_ASP_*`, `INDIA_GSP_*`, `KENYA_ETIMS_*`,
 
 ### Connecting to a real UAE ASP
 
-`src/authority/uae-asp.js` has a `TODO(live ASP)` in its live connector. To finish it you need:
+`backend/src/authority/uae-asp.js` has a `TODO(live ASP)` in its live connector. To finish it you need:
 
 1. A contract with an FTA-accredited ASP, and Peppol participant registration for your TRN (scheme `0235`).
 2. The ASP's API base URL, plus client credentials (`UAE_ASP_BASE_URL`, `UAE_ASP_CLIENT_ID`, `UAE_ASP_CLIENT_SECRET`).
@@ -224,7 +255,7 @@ Mark network and 5xx errors `retryable = true`, so the worker's retry logic appl
 
 If your company already runs SAP DRC (cloud edition) on BTP, the app can hand
 validated documents to DRC, and DRC does the country submission. The connector
-is `src/authority/drc.js`.
+is `backend/src/authority/drc.js`.
 
 1. From the BTP service key, set `DRC_BASE_URL`, `DRC_TOKEN_URL`, `DRC_CLIENT_ID`
    and `DRC_CLIENT_SECRET` (OAuth2 client credentials).
@@ -241,20 +272,63 @@ is `src/authority/drc.js`.
 DRC's status words are mapped to Accepted / Rejected / pending in
 `classify()` in `drc.js`; adjust the word lists once you have seen real replies.
 
-## Layout
+## Folder structure
 
 ```
-src/config.js            the only reader of .env / environment variables
-src/server.js            start-up, startup checks, worker
-src/app.js               HTTP API, auth, roles, API keys
-src/db.js                schema, migrations, bootstrap from config, key hashing
-src/service.js           ingestion, lifecycle, suggested fixes, worker, queries, audit
-src/model.js             canonical document model, CSV mapping
-src/xml-import.js        XML reader, UBL 2.1 → canonical mapping
-src/validation.js        common rules
-src/countries/*.js       country packs (rules + payload builders); ae-config.js for UAE identifiers
-src/authority/*.js       connectors: sandbox, UAE ASP, registry
-public/                  web UI (no build step)
-samples/, scripts/       demo batches, generator and loader
-test/                    node:test suites (helpers.js holds the test-only settings)
+edoc-compliance-manager/
+├── package.json             npm workspaces; the commands below run from here
+├── .env                     your settings (not in git; stays here)
+├── data/                    SQLite database (created on first start; not in git)
+├── README.md
+├── backend/                 Node.js server, API, database, tests
+│   ├── package.json
+│   ├── src/
+│   │   ├── config.js        the only reader of .env / environment variables
+│   │   ├── server.js        start-up, startup checks, worker
+│   │   ├── app.js           HTTP API, auth, roles, API keys; serves frontend/
+│   │   ├── users.js         user administration (admin only): roles, activation, passwords
+│   │   ├── excel.js         Excel (.xlsx) checker: every problem found before import
+│   │   ├── db.js            schema, migrations, bootstrap from config, key hashing
+│   │   ├── service.js       ingestion, lifecycle, suggested fixes, worker, queries, audit
+│   │   ├── model.js         canonical document model, CSV mapping
+│   │   ├── xml-import.js    XML reader, UBL 2.1 → canonical mapping
+│   │   ├── validation.js    common rules
+│   │   ├── countries/       country packs (rules + payload builders)
+│   │   └── authority/       connectors: sandbox, UAE ASP, DRC
+│   ├── samples/             demo batches
+│   ├── scripts/             generator, loader and DRC helper scripts
+│   ├── exports/             DRC/Peppol WSDL files and exported payloads (not in git)
+│   └── test/                node:test suites (helpers.js holds the test-only settings)
+└── frontend/                web UI, plain HTML/CSS/JS (no build step)
+    ├── index.html
+    └── src/                 app.js, styles.css
 ```
+
+Run everything from the project root:
+
+```bash
+npm run dev                  # development: restarts on change; serves the UI and API on one port
+npm start                    # production: one Node process, one port
+npm test                     # all test suites
+```
+
+## Using MySQL instead of SQLite
+
+SQLite (one file, `DATABASE_PATH`) is the default. To use MySQL / MariaDB,
+for example Hostinger MySQL, set in `.env`:
+
+```
+DB_CLIENT=mysql
+DB_HOST=<host>
+DB_PORT=3306
+DB_NAME=<database>
+DB_USER=<user>
+DB_PASSWORD=<password>
+DB_SSL=0
+```
+
+Run `npm install` (adds `mysql2`), then `npm run db:check`: it connects and
+creates the tables. When running on your own PC against a hosted database,
+allow your PC's IP under the host's remote / external connections first.
+If the host does not allow triggers, the start-up log says so; the app itself
+never changes or deletes audit rows.

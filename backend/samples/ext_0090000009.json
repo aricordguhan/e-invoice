@@ -1,0 +1,66 @@
+{
+  "documents": [
+    {
+      "sourceDocId": "EXT_0090000009",
+      "country": "AE",
+      "companyCode": "N001",
+      "docType": "INV",
+      "docNumber": "EXT_0090000009",
+      "issueDate": "2026-11-24",
+      "issueTime": "10:39:57",
+      "dueDate": "2026-12-09",
+      "currency": "AED",
+      "customizationId": "urn:peppol:pint:billing-1@ae-1",
+      "profileId": "urn:peppol:bis:billing",
+      "transactionType": "00000000",
+      "seller": {
+        "name": "Nia Limited",
+        "taxId": "100314157700003",
+        "endpointId": "1000304962",
+        "legalId": "18562312",
+        "legalIdType": "TL",
+        "legalAuthority": "Department of Economic Development - Dubai",
+        "address": {
+          "line1": "No. 27, Street 112, JAFZA South",
+          "city": "Dubai",
+          "state": "DXB",
+          "country": "AE"
+        }
+      },
+      "buyer": {
+        "name": "Gulf Trading LLC",
+        "taxId": "100123456789003",
+        "endpointId": "1000304962",
+        "address": {
+          "line1": "Sheikh Zayed Road, Tower A",
+          "city": "Dubai",
+          "state": "DXB",
+          "country": "AE"
+        }
+      },
+      "payment": {
+        "meansCode": "20",
+        "iban": "AE301221234567890654322",
+        "bic": "EBILAEAD"
+      },
+      "lines": [
+        {
+          "description": "outdoor unit",
+          "itemCode": "000000000000000002",
+          "quantity": 5,
+          "unit": "EA",
+          "unitPrice": 500,
+          "taxRate": 5,
+          "vatCategory": "S",
+          "declaredTaxAmount": 125
+        }
+      ],
+      "declaredTotals": {
+        "net": 2500,
+        "tax": 125,
+        "gross": 2625,
+        "payable": 2625
+      }
+    }
+  ]
+}
