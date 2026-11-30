@@ -10,6 +10,7 @@ const { xmlToDocuments, XmlError } = require('./xml-import');
 const { validateDocument, hasErrors } = require('./validation');
 const { getPack } = require('./countries');
 const { withTransaction } = require('./db');
+const { parsePush, drcPushLabel, attachmentFileName } = require('./views');
 
 const STATUSES = ['VALIDATION_FAILED', 'READY', 'QUEUED', 'SUBMITTED', 'ACCEPTED', 'REJECTED', 'ERROR', 'CANCELLED', 'DISCARDED'];
 const EDITABLE = ['VALIDATION_FAILED', 'READY', 'REJECTED', 'ERROR'];
@@ -482,18 +483,41 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   // Stores a message pushed by SAP DRC and links it to a document when the
   // message mentions the document number or the ID it was sent with. Payloads
   // are sometimes base64-encoded, so those parts are decoded for matching.
+  // Stores a push exactly as received: one INSERT, the only work done before
+  // the reply to SAP. Matching and status changes follow in processDrcPush.
+  async function storeDrcPush({ body, contentType }) {
+    const info = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id) VALUES (?,?,?,?)')
+      .run(now(), contentType, body, null);
+    return Number(info.lastInsertRowid);
+  }
+
+  // Pushes still being processed. drcIdle() waits for them (tests and shutdown).
+  const inFlight = new Set();
+  function track(promise) {
+    inFlight.add(promise);
+    const done = () => inFlight.delete(promise);
+    promise.then(done, done);
+    return promise;
+  }
+  async function drcIdle() {
+    while (inFlight.size) await Promise.allSettled([...inFlight]);
+  }
+
+  function processDrcPush(pushId, { body, contentType }) {
+    return track(processPush(pushId, { body, contentType }));
+  }
+
+  // Store and process in one call (the replay script and tests use this).
   async function recordDrcPush({ body, contentType, existingId = null }) {
+    const id = existingId ?? await storeDrcPush({ body, contentType });
+    return processDrcPush(id, { body, contentType });
+  }
+
+  async function processPush(pushId, { body, contentType }) {
     // SAP DRC push (same format as its push to S/4HANA Cloud, "DcpPushService"):
     // Action (e.g. PUSH_VAL_ERR), Document/DocumentId (our document number),
     // Document/Content (base64 XML, e.g. a DeliveryReport with Schematron errors).
     const tag = (name, src = body) => (new RegExp(`<(?:\\w+:)?${name}>([\\s\\S]*?)</(?:\\w+:)?${name}>`).exec(src) || [])[1];
-    // The raw message is stored first, so it survives even if matching or the status update fails.
-    let pushId = existingId;
-    if (!existingId) {
-      const info = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id) VALUES (?,?,?,?)')
-        .run(now(), contentType, body, null);
-      pushId = Number(info.lastInsertRowid);
-    }
     const action = tag('Action') || null;
     const docId = tag('DocumentId') || null;
     let content = '';
@@ -573,6 +597,35 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     return db.prepare('SELECT p.id, p.received_at, p.content_type, p.document_id, d.doc_number, p.body FROM drc_pushes p LEFT JOIN documents d ON d.id = p.document_id ORDER BY p.id DESC LIMIT 50').all();
   }
 
+  // Everything SAP DRC pushed for one document, oldest first, with a readable label.
+  async function attachmentsFor(documentId) {
+    const rows = await db.prepare('SELECT id, received_at, body FROM drc_pushes WHERE document_id = ? ORDER BY id').all(documentId);
+    return rows.map((r) => {
+      const info = parsePush(r.body);
+      const { label, short } = drcPushLabel(info);
+      return { id: r.id, receivedAt: r.received_at, action: info.action, documentType: info.documentType, label, short };
+    });
+  }
+
+  // One push as a file: the decoded XML and a name such as 4711_TDD.xml.
+  async function drcPushFile(id) {
+    const row = await db.prepare('SELECT p.body, d.doc_number FROM drc_pushes p LEFT JOIN documents d ON d.id = p.document_id WHERE p.id = ?').get(id);
+    if (!row) throw new ActionError('Push not found', 404);
+    const { label, short } = drcPushLabel(parsePush(row.body));
+    return { xml: await drcPushContent(id), label, fileName: attachmentFileName(row.doc_number || `push-${id}`, short) };
+  }
+
+  async function docNumberOf(documentId) {
+    if (!documentId) return null;
+    return (await db.prepare('SELECT doc_number FROM documents WHERE id = ?').get(documentId))?.doc_number ?? null;
+  }
+
+  // Runs one pass of the worker now. Hostinger stops an idle Node process, and
+  // the timer does not run while it is stopped, so requests kick the worker too.
+  function kick() {
+    tick().catch((e) => console.error('[worker]', e));
+  }
+
   async function auditLog(q = {}) {
     const where = [];
     const args = [];
@@ -586,7 +639,8 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
 
   return {
     ingest, ingestCsv, ingestXml, update, applyFixes, revalidate, submit, discard, cancel, refresh,
-    list, get, dashboard, auditLog, tick, submitOne, pollOne, startWorker, audit, recordDrcPush, listDrcPushes, drcPushContent,
+    list, get, dashboard, auditLog, tick, kick, submitOne, pollOne, startWorker, audit,
+    storeDrcPush, processDrcPush, recordDrcPush, drcIdle, listDrcPushes, drcPushContent, drcPushFile, attachmentsFor, docNumberOf,
   };
 }
 

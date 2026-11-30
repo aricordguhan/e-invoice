@@ -19,6 +19,8 @@ async function main() {
 
   const { app, svc } = createApp({ db, config });
   svc.startWorker(config.worker.intervalMs);
+  // Queued documents from before a restart go out now, not after the first timer tick.
+  svc.kick();
   const { port, host } = config.server;
   app.listen(port, host, () => console.log(`eDocument Compliance Manager on http://${host}:${port} (authority mode: ${config.authorityMode})`));
 }

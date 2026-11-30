@@ -194,7 +194,7 @@ function mtlsFetch({ cert, key }) {
   });
 }
 
-function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
+function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () => Date.now(), log = console.log } = {}) {
   const x509 = settings.auth === 'x509';
   if (x509 && settings.certFile && settings.keyFile && fetchImpl === globalThis.fetch) {
     try {
@@ -273,6 +273,21 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
     return { res, json };
   }
 
+  // One line per submit call in the hosting log: time, method, path, status,
+  // duration and document number. No credentials, no document content.
+  async function logged(method, path, opts, docNumber) {
+    const started = Date.now();
+    const line = (status) => log(`[access] ${new Date().toISOString()} DRC ${method} ${path} ${status} ${Date.now() - started}ms doc=${docNumber || '-'}`);
+    try {
+      const out = await authed(method, path, opts);
+      line(out.res.status);
+      return out;
+    } catch (e) {
+      line(e.httpStatus || (e.rejected ? 'fault' : 'error'));
+      throw e;
+    }
+  }
+
   return {
     name: 'SAP DRC cloud edition',
     // SOAP mode has no status call: the result arrives as a push, so the
@@ -285,7 +300,7 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
         const instanceId = crypto.randomUUID().replace(/-/g, '').toUpperCase();
         const envelope = soapEnvelope(toSbdh(payload, { instanceId, createdAt: new Date(now()).toISOString().replace(/\.\d{3}Z$/, 'Z') }));
         try {
-          await authed('POST', settings.submitPath, { body: envelope, headers: { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: '""' } });
+          await logged('POST', settings.submitPath, { body: envelope, headers: { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: '""' } }, doc?.docNumber);
         } catch (e) {
           if (e instanceof DrcRejection) e.ticket = instanceId; // so a later push can be matched
           throw e;
@@ -296,7 +311,7 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
       const asDocument = settings.sendAs === 'document';
       const body = asDocument ? JSON.stringify({ country, reference, document: doc }) : payload;
       const contentType = asDocument ? 'application/json' : (format === 'xml' ? 'application/xml' : 'application/json');
-      const { res, json } = await authed('POST', settings.submitPath, { body, headers: { 'Content-Type': contentType } });
+      const { res, json } = await logged('POST', settings.submitPath, { body, headers: { 'Content-Type': contentType } }, doc?.docNumber);
       const location = res.headers.get('location');
       const id = pick(json, ID_FIELDS) || (location ? location.split('/').filter(Boolean).pop() : null);
       if (!id) throw new DrcError(`SAP DRC accepted the request but returned no document ID; reply: ${JSON.stringify(json).slice(0, 300)}`);

@@ -7,6 +7,13 @@ const { createAuthority } = require('./authority');
 const { listPacks } = require('./countries');
 const { COMMON_RULES } = require('./validation');
 const { checkExcel, XLSX_MIME } = require('./excel');
+const { renderInvoiceHtml, prettyXml, xmlViewPage, safeFileBase } = require('./views');
+
+// Headers for pages that show stored text: scripts are blocked, so only the page's own style runs.
+const DISPLAY_HEADERS = {
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+  'Cache-Control': 'no-store',
+};
 
 // The operation a SAP DRC push calls (the child of SOAP Body), or the root element of a plain XML body.
 function operationName(body) {
@@ -51,6 +58,14 @@ function createApp({ db, config }) {
   // sees the HTTPS connection when the session cookie is marked Secure.
   if (config.server.cookieSecure) app.set('trust proxy', 1);
 
+  // Hostinger stops the process after 300 s without requests, and the worker timer
+  // stops with it. After every request that can queue work (anything but GET) and
+  // after health checks, run one worker pass once the response has gone out.
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' || req.path === '/api/health') res.on('finish', () => svc.kick());
+    next();
+  });
+
   // ---- SAP DRC push (validation errors / status from the BTP destination) ----
   // Registered before the JSON/XML parsers so the body is kept exactly as sent.
   app.post('/api/v1/drc/push', express.text({ type: () => true, limit: '25mb' }), async (req, res) => {
@@ -66,13 +81,29 @@ function createApp({ db, config }) {
     // content and no credentials: only the header values and the operation name.
     console.log(`[drc push] Content-Type=${req.get('content-type') || '-'} SOAPAction=${req.get('soapaction') || '-'} `
       + `operation=${operationName(body) || '-'} bytes=${body.length} reply=${config.drc.pushReply}`);
+    // Only the INSERT happens before the reply (a cold start should answer SAP quickly).
+    // Matching and status changes follow the reply, and are logged below.
+    const started = Date.now();
+    const contentType = req.get('content-type') || null;
+    let pushId = null;
     try {
-      await svc.recordDrcPush({ body, contentType: req.get('content-type') || null });
+      pushId = await svc.storeDrcPush({ body, contentType });
     } catch (e) {
-      // recordDrcPush stores the raw body before it matches anything, so the message is kept.
+      console.error('[drc push] could not store the message:', e.message);
+    }
+    sendDrcReply(res, body, config.drc.pushReply);
+    if (pushId === null) {
+      console.log(`[access] POST /api/v1/drc/push 200 ${Date.now() - started}ms doc=- (not stored)`);
+      return;
+    }
+    try {
+      const out = await svc.processDrcPush(pushId, { body, contentType });
+      const docNumber = await svc.docNumberOf(out.documentId);
+      console.log(`[access] POST /api/v1/drc/push 200 ${Date.now() - started}ms doc=${docNumber || '-'} push=${pushId}`);
+    } catch (e) {
+      // The raw body is already stored, so nothing received is lost.
       console.error('[drc push] could not process the message (raw body kept):', e.message);
     }
-    return sendDrcReply(res, body, config.drc.pushReply);
   });
 
   app.use(express.json({ limit: '25mb' }));
@@ -287,6 +318,33 @@ function createApp({ db, config }) {
 
   app.get('/api/drc/pushes', viewer, wrap(async () => (await svc.listDrcPushes()).map(({ body, ...p }) => ({ ...p, xml: `/api/drc/pushes/${p.id}/xml` }))));
   app.get('/api/drc/pushes/:id/xml', viewer, wrap(async (req, res) => { res.type('application/xml').send(await svc.drcPushContent(Number(req.params.id))); }));
+  // Pretty-printed view of one push, in the browser.
+  app.get('/api/drc/pushes/:id/view', viewer, wrap(async (req, res) => {
+    const f = await svc.drcPushFile(Number(req.params.id));
+    res.set(DISPLAY_HEADERS).type('html').send(xmlViewPage(f.label, prettyXml(f.xml)));
+  }));
+  // The same XML as a file, named after the document (4711_TDD.xml).
+  app.get('/api/drc/pushes/:id/download', viewer, wrap(async (req, res) => {
+    const f = await svc.drcPushFile(Number(req.params.id));
+    res.set('Content-Disposition', `attachment; filename="${f.fileName}"`).type('application/xml').send(f.xml);
+  }));
+  // Everything DRC pushed for one document (TDD, FTA response, delivery, receipts, errors).
+  app.get('/api/documents/:id/attachments', viewer, wrap(async (req) => {
+    const d = await svc.get(req.params.id);
+    const items = await svc.attachmentsFor(d.id);
+    return {
+      document: d.doc_number,
+      items: items.map((i) => ({ ...i, view: `/api/drc/pushes/${i.id}/view`, download: `/api/drc/pushes/${i.id}/download` })),
+      invoice: { display: `/api/documents/${encodeURIComponent(d.id)}/invoice.html`, download: `/api/documents/${encodeURIComponent(d.id)}/invoice.html?download=1` },
+    };
+  }));
+  // The invoice as a readable HTML page (display copy of the document).
+  app.get('/api/documents/:id/invoice.html', viewer, wrap(async (req, res) => {
+    const d = await svc.get(req.params.id);
+    const html = renderInvoiceHtml(d.data, { id: d.id, status: d.status });
+    if (req.query.download) res.set('Content-Disposition', `attachment; filename="${safeFileBase(d.doc_number)}.html"`);
+    res.set(DISPLAY_HEADERS).type('html').send(html);
+  }));
   app.get('/api/dashboard', viewer, wrap(() => svc.dashboard()));
   app.get('/api/audit', viewer, wrap((req) => svc.auditLog(req.query)));
   app.get('/api/countries', viewer, (req, res) => res.json({ common: COMMON_RULES, packs: listPacks() }));

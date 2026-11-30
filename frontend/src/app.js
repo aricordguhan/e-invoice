@@ -349,13 +349,39 @@ async function openDocument(id, tab = 'overview') {
   renderDrawer();
 }
 
+// Attachments: what SAP DRC pushed for this document (TDD, FTA response, delivery, receipts, errors).
+async function loadAttachments() {
+  const id = current?.id;
+  try {
+    const a = await api(`/api/documents/${encodeURIComponent(id)}/attachments`);
+    if (currentTab === 'attachments' && $('#attachBox') && current?.id === id) $('#attachBox').innerHTML = attachmentsHtml(a);
+  } catch (e) {
+    if ($('#attachBox')) $('#attachBox').innerHTML = `<p class="sev-error">${esc(e.message)}</p>`;
+  }
+}
+
+function attachmentsHtml(a) {
+  const rows = a.items.map((i) => `<tr>
+      <td>${esc(dt(i.receivedAt) || i.receivedAt)}</td><td>${esc(i.label)}</td>
+      <td class="mono">${esc(i.action || '')}</td><td class="mono">${esc(i.documentType || '')}</td>
+      <td class="wrap"><a class="btn sm" href="${esc(i.view)}" target="_blank" rel="noopener">View</a>
+        <a class="btn sm" href="${esc(i.download)}">Download</a></td></tr>`).join('');
+  return `<div class="toolbar">
+      <a class="btn" href="${esc(a.invoice.display)}" target="_blank" rel="noopener">Display invoice (HTML)</a>
+      <a class="btn" href="${esc(a.invoice.download)}">Download invoice (.html)</a></div>
+    ${a.items.length
+      ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Attachment</th><th>Action</th><th>Document type</th><th></th></tr></thead>
+         <tbody>${rows}</tbody></table></div>`
+      : '<p class="muted">SAP DRC has not pushed anything for this document yet.</p>'}`;
+}
+
 function renderDrawer() {
   const d = current;
   const doc = d.data;
   const a = new Set(d.allowedActions);
   const op = can('operator');
   const errs = d.validation.filter((m) => m.severity === 'error').length;
-  const tabs = [['overview', 'Overview'], ['validation', `Validation (${d.validation.length})`], ['payload', 'Payload'], ['authority', 'Authority response'], ['history', `History (${d.history.length})`]];
+  const tabs = [['overview', 'Overview'], ['validation', `Validation (${d.validation.length})`], ['payload', 'Payload'], ['authority', 'Authority response'], ['attachments', 'Attachments'], ['history', `History (${d.history.length})`]];
   if (op && a.has('edit')) tabs.push(['edit', 'Edit & reprocess']);
 
   $('#drawerBody').innerHTML = `
@@ -380,6 +406,7 @@ function renderDrawer() {
   $$('[data-tab]', $('#drawerBody')).forEach((b) => b.addEventListener('click', () => { currentTab = b.dataset.tab; renderDrawer(); }));
   $$('[data-act]', $('#drawerBody')).forEach((b) => b.addEventListener('click', () => docAction(b.dataset.act)));
   if (currentTab === 'edit') bindEdit();
+  if (currentTab === 'attachments') loadAttachments();
 }
 
 async function docAction(action) {
@@ -463,6 +490,7 @@ const TABS = {
        <pre class="code">${esc(JSON.stringify(d.authority_response, null, 2))}</pre>`
     : '<p class="muted">Nothing has been sent to the authority yet.</p>'),
 
+  attachments: () => '<div id="attachBox" class="muted">Loading…</div>',
   history: (d) => `<ul class="timeline">${d.history.map((h) => `<li>
       <strong>${esc(h.event.replace(/_/g, ' ').toLowerCase())}</strong>
       ${h.from_status || h.to_status ? ` ${h.from_status ? pill(h.from_status) : ''} → ${h.to_status ? pill(h.to_status) : ''}` : ''}
