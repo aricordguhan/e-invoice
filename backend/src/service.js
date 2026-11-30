@@ -15,6 +15,22 @@ const STATUSES = ['VALIDATION_FAILED', 'READY', 'QUEUED', 'SUBMITTED', 'ACCEPTED
 const EDITABLE = ['VALIDATION_FAILED', 'READY', 'REJECTED', 'ERROR'];
 const LOCKED = ['QUEUED', 'SUBMITTED', 'ACCEPTED', 'CANCELLED'];
 const MAX_AUTO_RETRIES = 3;
+// Milestones from SAP DRC pushes, shown while a document waits for the FTA
+// verdict (SUBMITTED). They come from the audit trail and do not change the status.
+const MILESTONES = {
+  RECEIVED_BY_FTA: 'Received by FTA – awaiting verdict',
+  RECEIVED_BY_BUYER_ACCESS_POINT: 'Received by buyer access point',
+  DELIVERED_TO_BUYER: 'Delivered to buyer',
+  DELIVERY_FAILED: 'Delivery to buyer failed',
+  DRC_PUSH_RECEIVED: 'SAP DRC update received',
+};
+const MILESTONE_SQL = Object.keys(MILESTONES).map((e) => `'${e}'`).join(',');
+// events: the document's audit events, oldest first. The latest milestone wins.
+function milestoneLabel(status, events) {
+  if (status !== 'SUBMITTED') return null;
+  const last = [...events].reverse().find((h) => Object.hasOwn(MILESTONES, h.event));
+  return last ? MILESTONES[last.event] : null;
+}
 // Fields a pack's suggested fix may change. Amounts, quantities, party data and
 // VAT data are never changed automatically.
 const SAFE_FIX_FIELDS = new Set(['customizationId', 'profileId', 'issueDate', 'currency', 'seller.taxId', 'buyer.taxId']);
@@ -386,12 +402,16 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     const order = `${sortable[q.sort] || 'updated_at'} ${q.dir === 'asc' ? 'ASC' : 'DESC'}`;
     const total = Number((await db.prepare(`SELECT COUNT(*) AS n FROM documents ${sql}`).get(...args)).n);
     const rows = (await db.prepare(`SELECT id, source_system, country, company_code, doc_type, doc_number, issue_date, currency, seller_name, seller_tax_id, buyer_name, buyer_tax_id,
-      net_amount, tax_amount, gross_amount, status, authority_ref, attempts, ingest_channel, batch_id, updated_at, validation FROM documents ${sql} ORDER BY ${order} LIMIT ? OFFSET ?`)
+      net_amount, tax_amount, gross_amount, status, authority_ref, attempts, ingest_channel, batch_id, updated_at, validation,
+      (SELECT a.event FROM audit_log a WHERE a.document_id = documents.id AND a.event IN (${MILESTONE_SQL}) ORDER BY a.id DESC LIMIT 1) AS milestone_event
+      FROM documents ${sql} ORDER BY ${order} LIMIT ? OFFSET ?`)
       .all(...args, limit, offset))
       .map((r) => {
         const v = JSON.parse(r.validation);
+        const milestone = milestoneLabel(r.status, r.milestone_event ? [{ event: r.milestone_event }] : []);
         delete r.validation;
-        return { ...r, errorCount: v.filter((x) => x.severity === 'error').length, warningCount: v.filter((x) => x.severity === 'warning').length };
+        delete r.milestone_event;
+        return { ...r, milestone, errorCount: v.filter((x) => x.severity === 'error').length, warningCount: v.filter((x) => x.severity === 'warning').length };
       });
     const statusCounts = Object.fromEntries(STATUSES.map((s) => [s, 0]));
     // Counts ignore the status filter so the status tiles always show the whole picture.
@@ -405,15 +425,17 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     const row = await getRow(id);
     if (!row) throw new ActionError('Document not found', 404);
     const pack = getPack(row.country);
+    const history = (await db.prepare('SELECT * FROM audit_log WHERE document_id = ? ORDER BY id').all(id))
+      .map((h) => ({ ...h, details: h.details ? JSON.parse(h.details) : null }));
     return {
       ...row,
       data: JSON.parse(row.data),
       validation: JSON.parse(row.validation),
       authority_response: row.authority_response ? JSON.parse(row.authority_response) : null,
+      milestone: milestoneLabel(row.status, history),
       connector: authority.connectorName(row.country),
       scheme: pack?.scheme,
-      history: (await db.prepare('SELECT * FROM audit_log WHERE document_id = ? ORDER BY id').all(id))
-        .map((h) => ({ ...h, details: h.details ? JSON.parse(h.details) : null })),
+      history,
       allowedActions: allowedActions(row, pack),
     };
   }
@@ -465,6 +487,13 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     // Action (e.g. PUSH_VAL_ERR), Document/DocumentId (our document number),
     // Document/Content (base64 XML, e.g. a DeliveryReport with Schematron errors).
     const tag = (name, src = body) => (new RegExp(`<(?:\\w+:)?${name}>([\\s\\S]*?)</(?:\\w+:)?${name}>`).exec(src) || [])[1];
+    // The raw message is stored first, so it survives even if matching or the status update fails.
+    let pushId = existingId;
+    if (!existingId) {
+      const info = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id) VALUES (?,?,?,?)')
+        .run(now(), contentType, body, null);
+      pushId = Number(info.lastInsertRowid);
+    }
     const action = tag('Action') || null;
     const docId = tag('DocumentId') || null;
     let content = '';
@@ -481,14 +510,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
         return (d.doc_number && text.includes(d.doc_number)) || (ticket && text.includes(ticket));
       });
     }
-    let pushId = existingId;
-    if (existingId) {
-      await db.prepare('UPDATE drc_pushes SET document_id = ? WHERE id = ?').run(doc ? doc.id : null, existingId);
-    } else {
-      const info = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id) VALUES (?,?,?,?)')
-        .run(now(), contentType, body, doc ? doc.id : null);
-      pushId = Number(info.lastInsertRowid);
-    }
+    await db.prepare('UPDATE drc_pushes SET document_id = ? WHERE id = ?').run(doc ? doc.id : null, pushId);
     if (!doc) return { id: pushId, documentId: null };
 
     // Message Level Status (MLS). From the FTA (0242:000773) it is the tax authority's verdict

@@ -1,10 +1,12 @@
 const { loadConfig, describeConfig, ConfigError } = require('./config');
 const { openDatabase, bootstrap } = require('./db');
 const { createApp } = require('./app');
+const { startupWarnings } = require('./startup-checks');
 
 async function main() {
   const config = loadConfig();
   console.log(describeConfig(config));
+  for (const w of startupWarnings(config)) console.warn(`[warning] ${w}`);
   const db = await openDatabase(config);
   console.log(config.database.client === 'mysql'
     ? `[setup] database: MySQL ${config.database.mysql.database} on ${config.database.mysql.host}:${config.database.mysql.port}`

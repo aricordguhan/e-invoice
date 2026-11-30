@@ -292,7 +292,7 @@ function renderRows() {
   $('#docRows').innerHTML = cockpit.rows.map((r) => `
     <tr class="clickable" data-id="${esc(r.id)}">
       <td><input type="checkbox" data-id="${esc(r.id)}" ${cockpit.selected.has(r.id) ? 'checked' : ''} aria-label="Select ${esc(r.doc_number)}"></td>
-      <td>${pill(r.status)}</td><td>${esc(r.country)}</td><td>${esc(r.doc_type)}</td><td class="mono">${esc(r.doc_number)}</td><td>${esc(r.issue_date)}</td>
+      <td>${pill(r.status)}${r.milestone ? `<div class="muted" style="font-size:12px">${esc(r.milestone)}</div>` : ''}</td><td>${esc(r.country)}</td><td>${esc(r.doc_type)}</td><td class="mono">${esc(r.doc_number)}</td><td>${esc(r.issue_date)}</td>
       <td>${esc(r.buyer_name || '')}</td><td class="mono">${esc(r.buyer_tax_id || '')}</td>
       <td class="num">${money(r.net_amount)}</td><td class="num">${money(r.tax_amount)}</td><td class="num">${money(r.gross_amount, r.currency)}</td>
       <td>${esc(r.source_system)}</td>
@@ -361,7 +361,7 @@ function renderDrawer() {
   $('#drawerBody').innerHTML = `
     <div class="page-head" style="margin:0">
       <div><h1>${esc(DOC_TYPE[d.doc_type] || d.doc_type)} <span class="mono">${esc(d.doc_number)}</span></h1>
-        <div>${pill(d.status)} <span class="muted">${esc(d.id)} · ${esc(packName(d.country))} · ${esc(d.scheme || '')}</span></div></div>
+        <div>${pill(d.status)}${d.milestone ? ` <strong>${esc(d.milestone)}</strong>` : ''} <span class="muted">${esc(d.id)} · ${esc(packName(d.country))} · ${esc(d.scheme || '')}</span></div></div>
       <div class="toolbar">
         ${op && a.has('submit') ? '<button class="btn primary" data-act="submit">Submit</button>' : ''}
         ${op && a.has('refresh') ? '<button class="btn" data-act="refresh">Check status</button>' : ''}

@@ -41,7 +41,7 @@ const VARIABLES = [
   'WORKER_INTERVAL_MS', 'RETRY_BASE_MS',
   ...Object.values(CONNECTOR_VARS).flatMap((p) => [`${p}_BASE_URL`, `${p}_CLIENT_ID`, `${p}_CLIENT_SECRET`]),
   'DRC_BASE_URL', 'DRC_TOKEN_URL', 'DRC_CLIENT_ID', 'DRC_CLIENT_SECRET',
-  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD',
+  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_REPLY',
 ];
 
 const DEFAULT_ENV_FILE = path.join(ROOT, '.env');
@@ -96,6 +96,10 @@ function loadConfig(options = {}) {
   if (!['secret', 'x509'].includes(drcAuth)) throw new ConfigError('DRC_AUTH must be "secret" or "x509"');
   const drcCountries = (vars.DRC_COUNTRIES || '').split(',').map((c) => c.trim().toUpperCase()).filter(Boolean);
   if (drcCountries.some((c) => !/^[A-Z]{2}$/.test(c))) throw new ConfigError('DRC_COUNTRIES must be two-letter country codes separated by commas, e.g. AE');
+
+  // How /api/v1/drc/push answers SAP DRC: soap (default), soap-full or empty. See app.js.
+  const drcPushReply = (vars.DRC_PUSH_REPLY || 'soap').toLowerCase();
+  if (!['soap', 'soap-full', 'empty'].includes(drcPushReply)) throw new ConfigError('DRC_PUSH_REPLY must be "soap", "soap-full" or "empty"');
 
   const dbPath = vars.DATABASE_PATH || 'data/edoc.db';
   const dbClient = (vars.DB_CLIENT || 'sqlite').toLowerCase();
@@ -163,6 +167,7 @@ function loadConfig(options = {}) {
       // validation errors and status messages to /api/v1/drc/push.
       pushUser: vars.DRC_PUSH_USER || null,
       pushPassword: vars.DRC_PUSH_PASSWORD || null,
+      pushReply: drcPushReply,
     },
     meta: {
       envFile,

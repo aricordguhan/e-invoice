@@ -8,6 +8,31 @@ const { listPacks } = require('./countries');
 const { COMMON_RULES } = require('./validation');
 const { checkExcel, XLSX_MIME } = require('./excel');
 
+// The operation a SAP DRC push calls (the child of SOAP Body), or the root element of a plain XML body.
+function operationName(body) {
+  const xml = String(body).replace(/<\?xml[^>]*\?>/, '');
+  const inBody = /<(?:\w+:)?Body\b[^>]*>\s*<((?:\w+:)?[\w.-]+)/.exec(xml);
+  return inBody ? inBody[1] : /<((?:\w+:)?[\w.-]+)/.exec(xml)?.[1] || null;
+}
+
+// Replies to a SAP DRC push, in the shape chosen by DRC_PUSH_REPLY:
+//   soap       the reply the app has always sent (text/xml, soapenv prefix)
+//   soap-full  the same empty DcpPushServiceResponse, with the "soap-env" prefix and the
+//              full Content-Type; for when SAP's push target expects the complete envelope
+//   empty      HTTP 200 with no body
+function sendDrcReply(res, body, mode) {
+  if (mode === 'empty') return res.status(200).end();
+  if (!/Envelope/.test(body)) return res.json({ ok: true });
+  if (mode === 'soap-full') {
+    return res.status(200).type('text/xml; charset=utf-8').send('<?xml version="1.0" encoding="utf-8"?>'
+      + '<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/"><soap-env:Header/><soap-env:Body>'
+      + '<n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style"/>'
+      + '</soap-env:Body></soap-env:Envelope>');
+  }
+  // Same reply shape as the S/4HANA DcpPushService (RFC-style SOAP): an empty response element.
+  return res.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header/><soapenv:Body><n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style"/></soapenv:Body></soapenv:Envelope>');
+}
+
 const LEGACY_EXCEL_TYPES = ['application/vnd.ms-excel', 'application/vnd.ms-excel.sheet.macroenabled.12', 'application/vnd.ms-excel.sheet.binary.macroenabled.12'];
 
 const jwt = require('jsonwebtoken');
@@ -22,6 +47,9 @@ function createApp({ db, config }) {
   const svc = createService(db, { authority: createAuthority(config), retryBaseMs: config.worker.retryBaseMs });
   const app = express();
   app.disable('x-powered-by');
+  // Behind the Hostinger reverse proxy, trust its X-Forwarded-* headers so Express
+  // sees the HTTPS connection when the session cookie is marked Secure.
+  if (config.server.cookieSecure) app.set('trust proxy', 1);
 
   // ---- SAP DRC push (validation errors / status from the BTP destination) ----
   // Registered before the JSON/XML parsers so the body is kept exactly as sent.
@@ -34,16 +62,17 @@ function createApp({ db, config }) {
     const ok = given.length === want.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(want));
     if (!ok) { res.set('WWW-Authenticate', 'Basic realm="drc-push"'); return res.status(401).json({ error: 'Unauthorized' }); }
     const body = typeof req.body === 'string' ? req.body : '';
+    // Logged so the request can be compared with what SAP sends. No base64
+    // content and no credentials: only the header values and the operation name.
+    console.log(`[drc push] Content-Type=${req.get('content-type') || '-'} SOAPAction=${req.get('soapaction') || '-'} `
+      + `operation=${operationName(body) || '-'} bytes=${body.length} reply=${config.drc.pushReply}`);
     try {
       await svc.recordDrcPush({ body, contentType: req.get('content-type') || null });
     } catch (e) {
-      console.error('[drc push] could not store message:', e.message);
+      // recordDrcPush stores the raw body before it matches anything, so the message is kept.
+      console.error('[drc push] could not process the message (raw body kept):', e.message);
     }
-    if (/Envelope/.test(body)) {
-      // Same reply shape as the S/4HANA DcpPushService (RFC-style SOAP): an empty response element.
-      return res.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header/><soapenv:Body><n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style"/></soapenv:Body></soapenv:Envelope>');
-    }
-    return res.json({ ok: true });
+    return sendDrcReply(res, body, config.drc.pushReply);
   });
 
   app.use(express.json({ limit: '25mb' }));
