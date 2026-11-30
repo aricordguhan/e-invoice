@@ -45,6 +45,63 @@ class DrcError extends Error {
   }
 }
 
+// DRC refused the document (a SOAP fault, e.g. a Schematron check failure).
+// Not retryable: the same document gets the same answer. `messages` has one
+// entry per rule, `raw` is the fault XML and `ticket` the SBDH instance ID.
+class DrcRejection extends DrcError {
+  constructor(message, { messages = [], raw = null, ticket = null } = {}) {
+    super(message, { retryable: false });
+    this.rejected = true;
+    this.messages = messages;
+    this.raw = raw;
+    this.ticket = ticket;
+  }
+}
+
+const decodeXml = (s) => String(s)
+  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+  .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+  .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+  .replace(/&amp;/g, '&');
+
+// Rule IDs as DRC and the Peppol Schematron print them: [ibr-143-ae],
+// [ibr-tdd-…], [aligned-ibrp-…], or a bare PEPPOL-… identifier.
+const RULE_ID = /\[((?:ibr|aligned-ibrp)[\w.-]*|PEPPOL-[\w.-]+)\]|(?<![\w[-])(PEPPOL-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?![\w-])/g;
+
+// Reads a SOAP Fault from a reply body. Returns null when there is none;
+// otherwise the fault code and string, the raw fault XML, and one message per
+// rule: the rule ID followed by the rule text up to the next rule.
+function soapFault(text) {
+  const m = /<(?:\w+:)?Fault\b[\s\S]*?<\/(?:\w+:)?Fault>/.exec(String(text || ''));
+  if (!m) return null;
+  const xml = m[0];
+  const field = (name) => {
+    const f = new RegExp(`<(?:\\w+:)?${name}[^>]*>([\\s\\S]*?)</(?:\\w+:)?${name}>`).exec(xml);
+    return f ? decodeXml(f[1]).replace(/\s+/g, ' ').trim() : '';
+  };
+  const faultCode = field('faultcode');
+  const faultString = field('faultstring');
+  // Tags become spaces so each rule's text runs on from its ID to the next one.
+  const flat = decodeXml(xml.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+  const hits = [...flat.matchAll(RULE_ID)];
+  const messages = hits.map((h, i) => ({
+    severity: 'error',
+    code: h[1] || h[2],
+    message: flat.slice(h.index, i + 1 < hits.length ? hits[i + 1].index : flat.length).trim(),
+  }));
+  if (!messages.length) {
+    messages.push({ severity: 'error', code: faultCode || 'SOAP_FAULT', message: faultString || flat.slice(0, 500) || 'SAP DRC returned a SOAP fault' });
+  }
+  const seen = new Set();
+  const unique = messages.filter((x) => {
+    const key = `${x.code}|${x.message}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { faultCode, faultString, messages: unique, raw: xml };
+}
+
 // Finds the first field from `names` anywhere in a (possibly nested) reply,
 // including OData's { d: { ... } } and { value: [ ... ] } wrappers.
 function pick(obj, names, depth = 0) {
@@ -166,7 +223,9 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
     }
     const text = await res.text();
     let json = null;
-    try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text.slice(0, 2000) }; }
+    // Non-JSON replies (SOAP) are kept whole, up to a generous limit, so a
+    // fault with many Schematron rules is not cut short.
+    try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text.slice(0, 50000) }; }
     return { res, json };
   }
 
@@ -198,9 +257,16 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
       token = null;
       ({ res, json } = await call(method, url(path), { ...opts, auth: `Bearer ${await accessToken()}` }));
     }
+    // A SOAP fault (HTTP 500 or 200) is DRC refusing the document, e.g. a
+    // Schematron check failure: not retryable, and every rule is kept.
+    const fault = soapFault(json.raw);
+    if (fault && ![401, 403, 404, 429].includes(res.status)) {
+      throw new DrcRejection(`SAP DRC rejected the document: ${fault.messages.map((m) => m.message).join(' | ')}`,
+        { messages: fault.messages, raw: fault.raw });
+    }
     if (!res.ok) {
-      const fault = /<(?:\w+:)?(?:faultstring|Text)[^>]*>([^<]*)</.exec(json.raw || '')?.[1];
-      const msg = messagesFrom(json)[0]?.message || fault || `HTTP ${res.status}${json.raw ? `: ${json.raw.slice(0, 200)}` : ''}`;
+      const faultText = /<(?:\w+:)?(?:faultstring|Text)[^>]*>([^<]*)</.exec(json.raw || '')?.[1];
+      const msg = messagesFrom(json)[0]?.message || faultText || `HTTP ${res.status}${json.raw ? `: ${json.raw.slice(0, 200)}` : ''}`;
       const hint = res.status === 403 ? ' (the service key lacks the needed role/scope)' : res.status === 404 ? ' (check DRC_SUBMIT_PATH / DRC_STATUS_PATH)' : '';
       throw new DrcError(`SAP DRC refused the request: ${msg}${hint}`, { retryable: res.status >= 500 || res.status === 429, status: res.status });
     }
@@ -209,15 +275,22 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
 
   return {
     name: 'SAP DRC cloud edition',
+    // SOAP mode has no status call: the result arrives as a push, so the
+    // worker must not poll the document.
+    supportsPolling: !soap,
 
     async submit({ country, payload, format, reference, doc }) {
       if (missing.length) notConfigured();
       if (soap) {
         const instanceId = crypto.randomUUID().replace(/-/g, '').toUpperCase();
         const envelope = soapEnvelope(toSbdh(payload, { instanceId, createdAt: new Date(now()).toISOString().replace(/\.\d{3}Z$/, 'Z') }));
-        const { json } = await authed('POST', settings.submitPath, { body: envelope, headers: { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: '""' } });
-        const fault = /<(?:\w+:)?faultstring[^>]*>([^<]*)</.exec(json.raw || '');
-        if (fault) throw new DrcError(`SAP DRC returned a SOAP fault: ${fault[1]}`);
+        try {
+          await authed('POST', settings.submitPath, { body: envelope, headers: { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: '""' } });
+        } catch (e) {
+          if (e instanceof DrcRejection) e.ticket = instanceId; // so a later push can be matched
+          throw e;
+        }
+        // Peppol Exchange answers "received" only; the outcome comes by push.
         return { ticket: instanceId };
       }
       const asDocument = settings.sendAs === 'document';
@@ -259,4 +332,4 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
   };
 }
 
-module.exports = { createDrcConnector, classify, pick, DrcError, toSbdh };
+module.exports = { createDrcConnector, classify, pick, DrcError, DrcRejection, soapFault, toSbdh };

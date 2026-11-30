@@ -235,7 +235,10 @@ function openDb(file) {
   if (!file) throw new Error('openDb needs a database path');
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+  // Several app processes (e.g. domain and www on Hostinger) may open the same
+  // file: wait for a lock instead of failing at once, and use WAL so readers
+  // do not block the writer.
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
   const have = new Set(db.prepare('PRAGMA table_info(source_systems)').all().map((c) => c.name));
   for (const [name, def] of SOURCE_SYSTEM_COLUMNS) {

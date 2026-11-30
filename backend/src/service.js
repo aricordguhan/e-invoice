@@ -220,7 +220,8 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   async function submit(id, actor) {
     const row = await getRow(id);
     requireStatus(row, ['READY', 'ERROR'], 'submit');
-    await setStatus(row, 'QUEUED', actor, 'SUBMIT_REQUESTED', null, { attempts: 0 });
+    // Due now; the worker claims it (see submitOne), so manual and automatic submits share one path.
+    await setStatus(row, 'QUEUED', actor, 'SUBMIT_REQUESTED', null, { attempts: 0, next_poll_at: null });
     return getRow(id);
   }
 
@@ -253,13 +254,37 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   async function refresh(id, actor) {
     const row = await getRow(id);
     requireStatus(row, ['SUBMITTED'], 'refresh');
-    await pollOne(row, actor);
+    const state = await pollOne(row, actor);
+    if (state === 'PENDING' && !pollsFor(row.country)) {
+      await audit(row.id, actor, 'STATUS_CHECKED', row.status, row.status, { note: 'Waiting for the result that SAP DRC pushes back (this connector does not poll)' });
+    }
     return getRow(id);
   }
 
   // ---- background processing --------------------------------------------
 
+  const SUBMIT_LEASE_MS = 2 * 60 * 1000;
+  const POLL_LEASE_MS = 30 * 1000;
+
+  // Some connectors (SAP DRC in SOAP mode) have no status call: their result
+  // arrives as a push, so the worker must not poll them.
+  const pollsFor = (country) => authority.connectorFor(country).supportsPolling !== false;
+
+  // Claims a row by writing a short lease into next_poll_at, in one UPDATE that
+  // only matches while the row is still due. Two app processes that share the
+  // database cannot both win the same claim, so a document is sent once.
+  async function claim(row, { status, leaseMs, allowNull = true }) {
+    const due = allowNull ? '(next_poll_at IS NULL OR next_poll_at <= ?)' : 'next_poll_at <= ?';
+    const r = await db.prepare(`UPDATE documents SET next_poll_at = ? WHERE id = ? AND status = ? AND ${due}`)
+      .run(new Date(Date.now() + leaseMs).toISOString(), row.id, status, now());
+    return r.changes === 1;
+  }
+
+  // Sends one QUEUED document. Every send goes through here (auto-submit,
+  // manual submit and automatic retries all end up QUEUED), so the claim above
+  // is the single guard against duplicate submissions.
   async function submitOne(row, actor = 'system') {
+    if (!(await claim(row, { status: 'QUEUED', leaseMs: SUBMIT_LEASE_MS }))) return false;
     const doc = JSON.parse(row.data);
     const pack = getPack(row.country);
     const reference = pack.documentReference(doc, row.payload);
@@ -268,21 +293,32 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     try {
       const { ticket } = await connector.submit({ country: row.country, payload: row.payload, format: row.payload_format, reference, doc });
       await setStatus(row, 'SUBMITTED', actor, 'SUBMITTED', { connector: authority.connectorName(row.country), ticket, attempt: attempts },
-        { submitted_at: now(), attempts, authority_response: JSON.stringify({ ticket }), next_poll_at: now() });
+        { submitted_at: now(), attempts, authority_response: JSON.stringify({ ticket }), next_poll_at: pollsFor(row.country) ? now() : null });
     } catch (e) {
+      if (e.rejected) {
+        // DRC refused the document (e.g. Schematron rules). The same document
+        // would get the same answer, so no automatic retry: one message per rule.
+        await setStatus(row, 'REJECTED', actor, 'SUBMIT_REJECTED', { attempt: attempts, error: e.message, messages: e.messages },
+          { attempts, next_poll_at: null, validation: JSON.stringify(e.messages), authority_response: JSON.stringify({ ticket: e.ticket, messages: e.messages, fault: e.raw }) });
+        return true;
+      }
       const retry = e.retryable && attempts < MAX_AUTO_RETRIES;
       const backoffMs = retryBaseMs * 2 ** (attempts - 1);
       await setStatus(row, retry ? 'QUEUED' : 'ERROR', actor, 'SUBMIT_FAILED', { attempt: attempts, error: e.message, willRetry: retry },
         { attempts, next_poll_at: retry ? new Date(Date.now() + backoffMs).toISOString() : null, authority_response: JSON.stringify({ error: e.message }) });
     }
+    return true;
   }
 
+  // Asks the connector for the outcome. Returns the state it reported.
   async function pollOne(row, actor = 'system') {
     const { ticket } = JSON.parse(row.authority_response || '{}');
-    const res = await authority.connectorFor(row.country).status({ country: row.country, ticket });
+    const connector = authority.connectorFor(row.country);
+    const res = await connector.status({ country: row.country, ticket });
     if (res.state === 'PENDING') {
-      await db.prepare('UPDATE documents SET next_poll_at = ? WHERE id = ?').run(new Date(Date.now() + 1000).toISOString(), row.id);
-      return;
+      const next = connector.supportsPolling === false ? null : new Date(Date.now() + 1000).toISOString();
+      await db.prepare('UPDATE documents SET next_poll_at = ? WHERE id = ?').run(next, row.id);
+      return 'PENDING';
     }
     const response = JSON.stringify({ ticket, ...res.raw, messages: res.messages });
     if (res.state === 'ACCEPTED') {
@@ -291,6 +327,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     } else {
       await setStatus(row, 'REJECTED', actor, 'REJECTED', { messages: res.messages }, { authority_response: response, next_poll_at: null });
     }
+    return res.state;
   }
 
   let running = false;
@@ -301,8 +338,11 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
       const t = now();
       const queued = await db.prepare("SELECT * FROM documents WHERE status = 'QUEUED' AND (next_poll_at IS NULL OR next_poll_at <= ?) ORDER BY updated_at LIMIT 50").all(t);
       for (const row of queued) await submitOne(row);
-      const pending = await db.prepare("SELECT * FROM documents WHERE status = 'SUBMITTED' AND (next_poll_at IS NULL OR next_poll_at <= ?) ORDER BY updated_at LIMIT 50").all(t);
-      for (const row of pending) await pollOne(row);
+      // NULL next_poll_at means "do not poll" (SOAP mode, or finished); only due rows are polled.
+      const pending = await db.prepare("SELECT * FROM documents WHERE status = 'SUBMITTED' AND next_poll_at IS NOT NULL AND next_poll_at <= ? ORDER BY updated_at LIMIT 50").all(t);
+      for (const row of pending) {
+        if (await claim(row, { status: 'SUBMITTED', leaseMs: POLL_LEASE_MS, allowNull: false })) await pollOne(row);
+      }
     } finally {
       running = false;
     }
@@ -524,7 +564,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
 
   return {
     ingest, ingestCsv, ingestXml, update, applyFixes, revalidate, submit, discard, cancel, refresh,
-    list, get, dashboard, auditLog, tick, startWorker, audit, recordDrcPush, listDrcPushes, drcPushContent,
+    list, get, dashboard, auditLog, tick, submitOne, pollOne, startWorker, audit, recordDrcPush, listDrcPushes, drcPushContent,
   };
 }
 
