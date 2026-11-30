@@ -4,13 +4,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
-const { COLUMNS, REQUIRED_COLUMNS } = require('../src/excel');
+const { COLUMNS, OPTIONAL_COLUMNS, REQUIRED_COLUMNS, TEXT_COLUMNS: TEXT, NUMBER_COLUMNS: NUMBER } = require('../src/excel');
 const { parseCsv } = require('../src/model');
-
-const TEXT = new Set(['sourceDocId', 'companyCode', 'docNumber', 'sellerTaxId', 'buyerTaxId', 'itemCode',
-  'originalDocNumber', 'sellerPostalCode', 'buyerPostalCode']);
-const NUMBER = new Set(['quantity', 'unitPrice', 'discount', 'taxRate', 'lineTaxAmount', 'taxAmountInTaxCurrency',
-  'declaredNet', 'declaredTax', 'declaredGross', 'declaredPayable']);
 
 async function main() {
   const dir = path.join(__dirname, '..', 'samples');
@@ -28,7 +23,7 @@ async function main() {
     col.width = Math.max(14, c.length + 2);
     // Text columns are formatted as Text, so typed IDs keep their leading zeros.
     if (TEXT.has(c)) col.numFmt = '@';
-    if (c === 'issueDate') col.numFmt = 'yyyy-mm-dd';
+    if (c === 'issueDate' || c === 'dueDate') col.numFmt = 'yyyy-mm-dd';
     if (NUMBER.has(c)) col.numFmt = '0.00';
   });
   for (const r of sample) {
@@ -49,6 +44,9 @@ async function main() {
     ['4. Tax IDs (TRN/TIN) and document numbers: the column is formatted as Text, so type them without changing the format.'],
     ['5. Amounts: plain numbers with a point as the decimal separator, rounded to 2 decimals on import.'],
     ['6. Save as Excel Workbook (.xlsx). Macro files (.xlsm) and old .xls files are not accepted.'],
+    [`7. Optional columns (leave them out of the header row if you do not need them): ${OPTIONAL_COLUMNS.join(', ')}.`],
+    ['8. UAE: the seller TRN is required. A buyer without a TRN gives a warning, not an error. Endpoint IDs, legal IDs, IBAN, BIC and the other codes are formatted as Text.'],
+    ['9. Payment: paymentMeansCode is the UNCL 4461 code (for example 30 = credit transfer); iban and bic go with it.'],
   ]);
   help.getColumn(1).width = 120;
   help.getRow(1).font = { bold: true };

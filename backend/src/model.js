@@ -143,6 +143,16 @@ function parseCsv(text) {
   return rows.slice(1).map((r) => Object.fromEntries(header.map((h, i) => [h, (r[i] ?? '').trim()])));
 }
 
+// Peppol / UAE identifiers of a party, from the optional <party>EndpointId, <party>LegalId, ... columns.
+function partyIds(r, p) {
+  return {
+    endpointId: r[`${p}EndpointId`],
+    legalId: r[`${p}LegalId`],
+    legalIdType: r[`${p}LegalIdType`],
+    legalAuthority: r[`${p}LegalAuthority`],
+  };
+}
+
 // CSV batches have one row per invoice line; header fields repeat on each row
 // and rows are grouped into documents by their document key.
 function csvToDocuments(text) {
@@ -158,13 +168,20 @@ function csvToDocuments(text) {
         docNumber: r.docNumber,
         issueDate: r.issueDate,
         currency: r.currency,
-        seller: { name: r.sellerName, taxId: r.sellerTaxId, addressLine1: r.sellerAddress, city: r.sellerCity, state: r.sellerState, postalCode: r.sellerPostalCode, country: r.country },
-        buyer: { name: r.buyerName, taxId: r.buyerTaxId, addressLine1: r.buyerAddress, city: r.buyerCity, state: r.buyerState, postalCode: r.buyerPostalCode, country: r.buyerCountry || r.country },
+        seller: { name: r.sellerName, taxId: r.sellerTaxId, addressLine1: r.sellerAddress, city: r.sellerCity, state: r.sellerState, postalCode: r.sellerPostalCode, country: r.country, ...partyIds(r, 'seller') },
+        buyer: { name: r.buyerName, taxId: r.buyerTaxId, addressLine1: r.buyerAddress, city: r.buyerCity, state: r.buyerState, postalCode: r.buyerPostalCode, country: r.buyerCountry || r.country, ...partyIds(r, 'buyer') },
         references: { originalDocNumber: r.originalDocNumber, originalIssueDate: r.originalIssueDate },
         customizationId: r.customizationId,
         profileId: r.profileId,
         taxCurrency: r.taxCurrency,
         taxAmountInTaxCurrency: r.taxAmountInTaxCurrency,
+        // Optional header fields (see OPTIONAL_COLUMNS in excel.js).
+        issueTime: r.issueTime,
+        dueDate: r.dueDate,
+        transactionType: r.transactionType,
+        ...([r.paymentMeansCode, r.iban, r.bic].some(Boolean) && {
+          payment: { meansCode: r.paymentMeansCode, iban: r.iban, bic: r.bic },
+        }),
         // Declared totals repeat on every row of the document; any one set enables the checks.
         ...([r.declaredNet, r.declaredTax, r.declaredGross, r.declaredPayable].some(Boolean) && {
           declaredTotals: { net: r.declaredNet, tax: r.declaredTax, gross: r.declaredGross, payable: r.declaredPayable },
@@ -183,6 +200,7 @@ function csvToDocuments(text) {
       isService: r.isService,
       vatCategory: r.vatCategory,
       declaredTaxAmount: r.lineTaxAmount,
+      commodityCode: r.commodityCode,
     });
   }
   return [...docs.values()];

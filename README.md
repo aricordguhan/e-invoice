@@ -203,6 +203,16 @@ CSV adds the columns `vatCategory`, `lineTaxAmount`, `customizationId`,
 `profileId`, `taxCurrency`, `taxAmountInTaxCurrency`, `declaredNet`,
 `declaredTax`, `declaredGross` and `declaredPayable`.
 
+Optional columns (a file may leave them out; CSV and Excel alike), needed for
+PINT AE:
+
+- Seller and buyer: `sellerEndpointId` / `buyerEndpointId` (the 10-digit TIN
+  used as Peppol endpoint), `sellerLegalId`, `sellerLegalIdType` (TL, EID, PAS,
+  CD), `sellerLegalAuthority`, and the same four with `buyer`.
+- Header: `issueTime` (HH:MM:SS), `dueDate` (YYYY-MM-DD), `transactionType`,
+  `paymentMeansCode` (UNCL 4461, e.g. 30 = credit transfer), `iban`, `bic`.
+- Line: `commodityCode`.
+
 ### Suggested fixes
 
 Some validation messages carry a suggested fix. An operator applies them with
@@ -271,6 +281,23 @@ is `backend/src/authority/drc.js`.
 
 DRC's status words are mapped to Accepted / Rejected / pending in
 `classify()` in `drc.js`; adjust the word lists once you have seen real replies.
+
+In SOAP mode (`DRC_PROTOCOL=soap`) the app does not poll: DRC's result arrives as
+a push to `/api/v1/drc/push` (Basic auth with `DRC_PUSH_USER` and
+`DRC_PUSH_PASSWORD`). A Schematron rejection from DRC is shown per rule, and the
+document is set to Rejected (not retried). While a document waits for the FTA,
+the cockpit shows the latest SAP milestone (for example "Delivered to buyer").
+
+`DRC_PUSH_REPLY` sets the answer to SAP's push: `soap` (default), `soap-full`
+(the full SOAP 1.1 envelope with the `soap-env` prefix and a `charset` on the
+content type) or `empty` (HTTP 200, no body). Each push is logged with its
+Content-Type, SOAPAction and operation name, without the content or the
+credentials. The app already receives the pushes, so when SAP still shows
+"Failed to push", the reply is the likely cause: try `soap-full` first (it
+matches the reply of SAP's generated ABAP service), then `empty`.
+
+At start-up the app warns if `DATABASE_PATH` is inside the app folder (Hostinger
+overwrites that folder on each deployment) or if the push credentials are missing.
 
 ## Folder structure
 

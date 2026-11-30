@@ -8,6 +8,13 @@ const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.s
 const MAX_LINES = 10000;      // invoice lines (rows) per file
 const MAX_PROBLEMS = 200;     // problems listed before "and N more"
 
+// Optional columns (used by some country packs, e.g. UAE PINT AE). A file may
+// leave them out of the header row; the rest of the layout is required.
+const OPTIONAL_COLUMNS = [
+  'sellerEndpointId', 'sellerLegalId', 'sellerLegalIdType', 'sellerLegalAuthority',
+  'buyerEndpointId', 'buyerLegalId', 'buyerLegalIdType', 'buyerLegalAuthority',
+  'issueTime', 'dueDate', 'transactionType', 'paymentMeansCode', 'iban', 'bic', 'commodityCode',
+];
 // Same columns as the CSV layout, in the same order.
 const COLUMNS = [
   'sourceDocId', 'country', 'companyCode', 'docType', 'docNumber', 'issueDate', 'currency',
@@ -16,18 +23,22 @@ const COLUMNS = [
   'originalDocNumber', 'lineDescription', 'itemCode', 'quantity', 'unit', 'unitPrice', 'discount',
   'taxRate', 'isService', 'vatCategory', 'lineTaxAmount', 'customizationId', 'profileId',
   'taxCurrency', 'taxAmountInTaxCurrency', 'declaredNet', 'declaredTax', 'declaredGross', 'declaredPayable',
+  ...OPTIONAL_COLUMNS,
 ];
 // Identifiers and codes: always read as text, so leading zeros and long numbers survive.
 const TEXT_COLUMNS = new Set(['sourceDocId', 'companyCode', 'docNumber', 'sellerTaxId', 'buyerTaxId', 'itemCode',
-  'originalDocNumber', 'sellerPostalCode', 'buyerPostalCode']);
-const DATE_COLUMNS = new Set(['issueDate']);
+  'originalDocNumber', 'sellerPostalCode', 'buyerPostalCode',
+  'sellerEndpointId', 'sellerLegalId', 'sellerLegalIdType', 'sellerLegalAuthority',
+  'buyerEndpointId', 'buyerLegalId', 'buyerLegalIdType', 'buyerLegalAuthority',
+  'issueTime', 'transactionType', 'paymentMeansCode', 'iban', 'bic', 'commodityCode']);
+const DATE_COLUMNS = new Set(['issueDate', 'dueDate']);
 const NUMBER_COLUMNS = new Set(['quantity', 'unitPrice', 'discount', 'taxRate', 'lineTaxAmount',
   'taxAmountInTaxCurrency', 'declaredNet', 'declaredTax', 'declaredGross', 'declaredPayable']);
 const MONEY_COLUMNS = new Set(['unitPrice', 'discount', 'lineTaxAmount', 'taxAmountInTaxCurrency',
   'declaredNet', 'declaredTax', 'declaredGross', 'declaredPayable']);
 const REQUIRED_COLUMNS = ['docNumber', 'country', 'issueDate', 'currency', 'sellerName', 'lineDescription', 'quantity', 'unitPrice'];
 const LINE_COLUMNS = new Set(['lineDescription', 'itemCode', 'quantity', 'unit', 'unitPrice', 'discount',
-  'taxRate', 'isService', 'vatCategory', 'lineTaxAmount']);
+  'taxRate', 'isService', 'vatCategory', 'lineTaxAmount', 'commodityCode']);
 const HEADER_COLUMNS = COLUMNS.filter((c) => !LINE_COLUMNS.has(c));
 const FORMULA_ERRORS = /^#(N\/A|VALUE!|REF!|DIV\/0!|NUM!|NAME\?|NULL!)$/;
 
@@ -115,7 +126,7 @@ async function checkExcel(buffer, { fileName = null } = {}) {
     colIndex.set(name, colNumber);
   });
   for (const name of COLUMNS) {
-    if (!colIndex.has(name)) at(1, name, '', 'column is missing from the header row.', 'Add it, spelled exactly as in the template (samples/invoices-template.xlsx).');
+    if (!colIndex.has(name) && !OPTIONAL_COLUMNS.includes(name)) at(1, name, '', 'column is missing from the header row.', 'Add it, spelled exactly as in the template (samples/invoices-template.xlsx).');
   }
   if (problems.length > headerProblems) return done();
 
@@ -228,4 +239,4 @@ async function checkExcel(buffer, { fileName = null } = {}) {
   return done({ sheet: sheetName, summary, csv });
 }
 
-module.exports = { checkExcel, describe, XLSX_MIME, COLUMNS, MAX_LINES, REQUIRED_COLUMNS };
+module.exports = { checkExcel, describe, XLSX_MIME, COLUMNS, OPTIONAL_COLUMNS, TEXT_COLUMNS, DATE_COLUMNS, NUMBER_COLUMNS, MAX_LINES, REQUIRED_COLUMNS };

@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { gstinCheckDigit } = require('../src/countries/IN');
+const { OPTIONAL_COLUMNS } = require('../src/excel');
 
 const gstin = (first14) => first14 + gstinCheckDigit(first14);
 const day = (offset) => new Date(Date.now() - offset * 86400000).toISOString().slice(0, 10);
@@ -97,7 +98,18 @@ fs.mkdirSync(out, { recursive: true });
 fs.writeFileSync(path.join(out, 'invoices.json'), JSON.stringify({ documents: docs }, null, 2));
 
 const header = ['sourceDocId', 'country', 'companyCode', 'docType', 'docNumber', 'issueDate', 'currency', 'sellerName', 'sellerTaxId', 'sellerAddress', 'sellerCity', 'sellerState', 'sellerPostalCode', 'buyerName', 'buyerTaxId', 'buyerAddress', 'buyerCity', 'buyerState', 'buyerPostalCode', 'originalDocNumber', 'lineDescription', 'itemCode', 'quantity', 'unit', 'unitPrice', 'discount', 'taxRate', 'isService',
-  'vatCategory', 'lineTaxAmount', 'customizationId', 'profileId', 'taxCurrency', 'taxAmountInTaxCurrency', 'declaredNet', 'declaredTax', 'declaredGross', 'declaredPayable'];
+  'vatCategory', 'lineTaxAmount', 'customizationId', 'profileId', 'taxCurrency', 'taxAmountInTaxCurrency', 'declaredNet', 'declaredTax', 'declaredGross', 'declaredPayable',
+  ...OPTIONAL_COLUMNS];
+// Values for the optional columns (blank unless the document carries them).
+const optionalValues = (d, l) => {
+  const v = {
+    sellerEndpointId: d.seller.endpointId, sellerLegalId: d.seller.legalId, sellerLegalIdType: d.seller.legalIdType, sellerLegalAuthority: d.seller.legalAuthority,
+    buyerEndpointId: d.buyer.endpointId, buyerLegalId: d.buyer.legalId, buyerLegalIdType: d.buyer.legalIdType, buyerLegalAuthority: d.buyer.legalAuthority,
+    issueTime: d.issueTime, dueDate: d.dueDate, transactionType: d.transactionType,
+    paymentMeansCode: d.payment?.meansCode, iban: d.payment?.iban, bic: d.payment?.bic, commodityCode: l.commodityCode,
+  };
+  return OPTIONAL_COLUMNS.map((c) => v[c] ?? '');
+};
 const csvRows = [];
 const addCsv = (d) => d.lines.forEach((l) => csvRows.push([
   d.sourceDocId, d.country, d.companyCode, d.docType, d.docNumber, d.issueDate, d.currency,
@@ -106,6 +118,7 @@ const addCsv = (d) => d.lines.forEach((l) => csvRows.push([
   d.references?.originalDocNumber || '', l.description, l.itemCode, l.quantity, l.unit || '', l.unitPrice, l.discount || '', l.taxRate, l.isService ? 'Y' : '',
   l.vatCategory || '', l.declaredTaxAmount ?? '', d.customizationId || '', d.profileId || '', d.taxCurrency || '', d.taxAmountInTaxCurrency ?? '',
   d.declaredTotals?.net ?? '', d.declaredTotals?.tax ?? '', d.declaredTotals?.gross ?? '', d.declaredTotals?.payable ?? '',
+  ...optionalValues(d, l),
 ]));
 for (let i = 10; i < 16; i++) {
   addCsv({ sourceDocId: `CSV-${i}`, country: 'IN', companyCode: '1000', docType: 'INV', docNumber: `MH/26/${String(i).padStart(4, '0')}`, issueDate: day(i % 3), currency: 'INR', seller: inSeller, buyer: i % 2 ? inBuyerKA : inBuyerMH, lines: inLines });
