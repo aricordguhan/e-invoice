@@ -8,6 +8,7 @@ const { listPacks } = require('./countries');
 const { COMMON_RULES } = require('./validation');
 const { checkExcel, XLSX_MIME } = require('./excel');
 const { renderInvoiceHtml, prettyXml, xmlViewPage, safeFileBase } = require('./views');
+const { createDrcCatch } = require('./drc-catch');
 
 // Headers for pages that show stored text: scripts are blocked, so only the page's own style runs.
 const DISPLAY_HEADERS = {
@@ -396,6 +397,24 @@ function createApp({ db, config }) {
     return { ok: true };
   }));
   createUserRoutes({ app, db, svc, wrap, admin });
+
+  // ---- diagnostic catch-all (DRC_CATCH_ALL=1 only) ----
+  // After every route, so only requests nothing else answered reach it; before the
+  // static files, which it passes through (GET/HEAD of a file that exists).
+  if (config.drc.catchAll) {
+    const frontendDir = path.join(__dirname, '..', '..', 'frontend');
+    const samplesDir = path.join(__dirname, '..', 'samples');
+    app.get('/api/drc/catch', admin, wrap(() => db.prepare('SELECT id, at, method, path, LENGTH(body) AS bytes FROM drc_catch ORDER BY id DESC LIMIT 200').all()));
+    app.get('/api/drc/catch/:id/body', admin, wrap(async (req, res) => {
+      const row = await db.prepare('SELECT id, body FROM drc_catch WHERE id = ?').get(Number(req.params.id));
+      if (!row) throw new ActionError('Not found', 404);
+      res.set('Content-Disposition', `attachment; filename="drc-catch-${row.id}.txt"`).type('text/plain; charset=utf-8').send(row.body);
+    }));
+    app.use(createDrcCatch({
+      db, pushUser: config.drc.pushUser, pushPassword: config.drc.pushPassword, frontendDir, samplesDir,
+    }));
+    console.log('[setup] DRC_CATCH_ALL=1: unhandled requests are logged and stored. Set DRC_CATCH_ALL=0 once the diagnosis is done.');
+  }
 
   app.use(express.static(path.join(__dirname, '..', '..', 'frontend')));
   app.use('/samples', express.static(path.join(__dirname, '..', 'samples')));

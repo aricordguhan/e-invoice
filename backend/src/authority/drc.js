@@ -194,7 +194,7 @@ function mtlsFetch({ cert, key }) {
   });
 }
 
-function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () => Date.now(), log = console.log } = {}) {
+function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () => Date.now(), log = (...m) => console.log(...m) } = {}) {
   const x509 = settings.auth === 'x509';
   if (x509 && settings.certFile && settings.keyFile && fetchImpl === globalThis.fetch) {
     try {

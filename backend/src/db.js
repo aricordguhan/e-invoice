@@ -95,6 +95,16 @@ CREATE TABLE IF NOT EXISTS drc_pushes (
   document_id TEXT
 );
 
+-- Requests caught by the diagnostic catch-all (DRC_CATCH_ALL=1), kept for download.
+CREATE TABLE IF NOT EXISTS drc_catch (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  method TEXT NOT NULL,
+  path TEXT NOT NULL,
+  headers_json TEXT NOT NULL,
+  body TEXT NOT NULL
+);
+
 -- The audit trail is append-only.
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
@@ -186,6 +196,14 @@ const MYSQL_TABLES = [
     failed INT NOT NULL,
     actor VARCHAR(128) NOT NULL,
     created_at VARCHAR(40) NOT NULL
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  `CREATE TABLE IF NOT EXISTS drc_catch (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    at VARCHAR(40) NOT NULL,
+    method VARCHAR(16) NOT NULL,
+    path VARCHAR(2048) NOT NULL,
+    headers_json LONGTEXT NOT NULL,
+    body LONGTEXT NOT NULL
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   `CREATE TABLE IF NOT EXISTS drc_pushes (
     id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,

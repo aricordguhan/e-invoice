@@ -41,7 +41,7 @@ const VARIABLES = [
   'WORKER_INTERVAL_MS', 'RETRY_BASE_MS',
   ...Object.values(CONNECTOR_VARS).flatMap((p) => [`${p}_BASE_URL`, `${p}_CLIENT_ID`, `${p}_CLIENT_SECRET`]),
   'DRC_BASE_URL', 'DRC_TOKEN_URL', 'DRC_CLIENT_ID', 'DRC_CLIENT_SECRET',
-  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_REPLY',
+  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_REPLY', 'DRC_CATCH_ALL',
 ];
 
 const DEFAULT_ENV_FILE = path.join(ROOT, '.env');
@@ -100,6 +100,9 @@ function loadConfig(options = {}) {
   // How /api/v1/drc/push answers SAP DRC: soap (default), soap-full or empty. See app.js.
   const drcPushReply = (vars.DRC_PUSH_REPLY || 'soap').toLowerCase();
   if (!['soap', 'soap-full', 'empty'].includes(drcPushReply)) throw new ConfigError('DRC_PUSH_REPLY must be "soap", "soap-full" or "empty"');
+
+  if (vars.DRC_CATCH_ALL !== undefined && !['0', '1'].includes(vars.DRC_CATCH_ALL)) throw new ConfigError('DRC_CATCH_ALL must be 0 or 1');
+  const drcCatchAll = vars.DRC_CATCH_ALL === '1';
 
   const dbPath = vars.DATABASE_PATH || 'data/edoc.db';
   const dbClient = (vars.DB_CLIENT || 'sqlite').toLowerCase();
@@ -168,6 +171,8 @@ function loadConfig(options = {}) {
       pushUser: vars.DRC_PUSH_USER || null,
       pushPassword: vars.DRC_PUSH_PASSWORD || null,
       pushReply: drcPushReply,
+      // Diagnostic catch-all for unhandled requests (see drc-catch.js). Off unless DRC_CATCH_ALL=1.
+      catchAll: drcCatchAll,
     },
     meta: {
       envFile,
