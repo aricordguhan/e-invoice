@@ -99,8 +99,8 @@ test('a wrong push password is refused whatever the reply mode', async () => {
   }
 });
 
-test('every push is logged with content type, SOAPAction, operation and the start of the body; never the password', async () => {
-  const t = await startTestServer(PUSH_ENV);
+test('with DRC_PUSH_DEBUG=1 every push is logged with content type, SOAPAction and the start of the body; never the password', async () => {
+  const t = await startTestServer({ ...PUSH_ENV, DRC_PUSH_DEBUG: '1' });
   try {
     const { logs } = await capture(async () => {
       await pushSettled(t, pushXml({ docId: 'LOG-1', content: '<secret-business-text/>' }));
@@ -109,7 +109,6 @@ test('every push is logged with content type, SOAPAction, operation and the star
     assert.ok(line, 'no log line for the push');
     assert.match(line, /Content-Type=text\/xml; charset=utf-8/);
     assert.match(line, /SOAPAction="urn:sap-com:document:sap:soap:functions:mc-style"/);
-    assert.match(line, /operation=n0:DcpPushService /);
     const everything = logs.join('\n');
     // The first 2000 characters of the body are logged on purpose (see app.js), so the body text is there.
     assert.ok(everything.includes('[drc push-in]   body (first 2000 characters of'), 'the body start was not logged');
@@ -129,7 +128,7 @@ test('a push that fails while being processed is still answered with 200 and its
     let r;
     const { errors } = await capture(async () => { r = await pushSettled(t, xml); });
     assert.equal(r.status, 200);
-    assert.match(await r.text(), /<soap:Body\/>/);
+    assert.match(await r.text(), /DcpPushServiceResponse/);
     assert.ok(errors.some((e) => /raw body kept/.test(e)), 'the failure was not logged');
     const stored = t.db.prepare("SELECT body FROM drc_pushes WHERE body LIKE '%PUSH-KEEP-1%'").get();
     assert.ok(stored, 'the raw push was not stored');
@@ -150,17 +149,17 @@ test('while a document awaits the FTA verdict, the latest push milestone is show
     await pushSettled(t, pushXml({ docId: 'MILE-1', content: receipt('C5') }));
     let d = (await t.ui(`/api/documents/${id}`)).body;
     assert.equal(d.status, 'SUBMITTED');
-    assert.equal(d.milestone, 'Received by FTA – awaiting verdict');
+    assert.equal(d.milestone, 'Sent to FTA – awaiting verdict');
 
     const mls = '<ApplicationResponse><cac:SenderParty><cbc:EndpointID schemeID="0088">000237-MLS.EU10</cbc:EndpointID></cac:SenderParty>'
       + '<cac:DocumentResponse><cbc:ResponseCode>AP</cbc:ResponseCode></cac:DocumentResponse></ApplicationResponse>';
     await pushSettled(t, pushXml({ docId: 'MILE-1', docType: 'MessageLevelResponse', content: mls }));
     d = (await t.ui(`/api/documents/${id}`)).body;
     assert.equal(d.status, 'SUBMITTED', 'SAP delivery reports do not change the status');
-    assert.equal(d.milestone, 'Delivered to buyer');
+    assert.equal(d.milestone, 'Confirmed by buyer access point');
 
     const list = (await t.ui('/api/documents?status=SUBMITTED')).body.rows.find((x) => x.id === id);
-    assert.equal(list.milestone, 'Delivered to buyer');
+    assert.equal(list.milestone, 'Confirmed by buyer access point');
   } finally {
     t.close();
   }

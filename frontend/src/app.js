@@ -177,7 +177,54 @@ async function viewDashboard() {
     const f = tr.dataset.country ? `country=${tr.dataset.country}` : tr.dataset.source ? `sourceSystem=${tr.dataset.source}` : `batchId=${tr.dataset.batch}`;
     location.hash = `cockpit?${f}`;
   });
+  loadDrcCards().catch(() => {});
   state.timer = setInterval(() => state.view === 'dashboard' && viewDashboard(), 15000);
+}
+
+// Dashboard cards for SAP DRC traffic: pushes that matched no document, and the incoming
+// documents SAP delivered to us (not ours to submit).
+async function loadDrcCards() {
+  const [unmatched, incoming] = await Promise.all([api('/api/drc/unmatched'), api('/api/incoming')]);
+  if (state.view !== 'dashboard' || !$('#main')) return;
+  $('#main').insertAdjacentHTML('beforeend', `
+    <div class="grid cols-2" id="drcCards">
+      <div class="card"><h3>Unmatched SAP DRC pushes</h3>
+        ${unmatched.length
+          ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Kind</th><th>Document</th><th>Ticket</th><th></th></tr></thead><tbody>
+             ${unmatched.map((p) => `<tr><td>${esc(dt(p.receivedAt) || p.receivedAt)}</td><td>${esc(p.kindLabel)}</td><td class="mono">${esc(p.documentId || '')}</td>
+               <td class="mono">${esc((p.documentName || '').slice(0, 12))}</td>
+               <td><button class="btn sm" data-view="${esc(p.view)}" data-title="${esc(p.kindLabel)}">View</button></td></tr>`).join('')}
+             </tbody></table></div>`
+          : '<p class="muted">Every SAP DRC push matched one of our documents.</p>'}
+      </div>
+      <div class="card"><h3>Incoming documents</h3>
+        ${incoming.length
+          ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Invoice</th><th>Seller</th><th class="num">Gross</th><th>Linked</th><th></th></tr></thead><tbody>
+             ${incoming.map((i) => `<tr><td>${esc(dt(i.received_at) || i.received_at)}</td><td class="mono">${esc(i.doc_number || '')}</td><td>${esc(i.seller_name || '')}</td>
+               <td class="num">${money(i.gross_amount, i.currency)}</td><td>${i.linked_document_id ? 'our document' : '—'}</td>
+               <td><a class="btn sm" href="${esc(i.invoice)}" target="_blank" rel="noopener">Invoice (HTML)</a></td></tr>`).join('')}
+             </tbody></table></div>`
+          : '<p class="muted">No incoming documents yet.</p>'}
+      </div>
+    </div>`);
+  $$('[data-view]', $('#drcCards')).forEach((b) => b.addEventListener('click', () => openFrameModal(b.dataset.view, b.dataset.title)));
+}
+
+// A pushed XML (pretty-printed by the server) in a modal frame.
+function openFrameModal(url, title) {
+  closeFrameModal();
+  const wrap = document.createElement('div');
+  wrap.id = 'frameModal';
+  wrap.className = 'modal-wrap';
+  wrap.innerHTML = `<div class="modal" role="dialog" aria-label="${esc(title)}">
+      <div class="modal-head"><strong>${esc(title)}</strong><button class="btn ghost" id="frameClose" aria-label="Close">✕</button></div>
+      <iframe src="${esc(url)}" title="${esc(title)}"></iframe></div>`;
+  document.body.appendChild(wrap);
+  wrap.querySelector('#frameClose').addEventListener('click', closeFrameModal);
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) closeFrameModal(); });
+}
+function closeFrameModal() {
+  document.getElementById('frameModal')?.remove();
 }
 
 const packName = (code) => {
@@ -334,6 +381,8 @@ let currentTab = 'overview';
 function closeDrawer() {
   $('#drawer').classList.add('hidden');
   $('#drawerBackdrop').classList.add('hidden');
+  clearTimeout(drawerTimer);
+  closeFrameModal();
   current = null;
 }
 $('#drawerBackdrop').addEventListener('click', closeDrawer);
@@ -347,6 +396,7 @@ async function openDocument(id, tab = 'overview') {
   $('#drawer').classList.remove('hidden');
   $('#drawerBackdrop').classList.remove('hidden');
   renderDrawer();
+  if (current.status === 'SUBMITTED') pollDrawer(current.id);
 }
 
 // Attachments: what SAP DRC pushed for this document (TDD, FTA response, delivery, receipts, errors).
@@ -354,7 +404,10 @@ async function loadAttachments() {
   const id = current?.id;
   try {
     const a = await api(`/api/documents/${encodeURIComponent(id)}/attachments`);
-    if (currentTab === 'attachments' && $('#attachBox') && current?.id === id) $('#attachBox').innerHTML = attachmentsHtml(a);
+    if (currentTab === 'attachments' && $('#attachBox') && current?.id === id) {
+      $('#attachBox').innerHTML = attachmentsHtml(a);
+      $$('[data-view]', $('#attachBox')).forEach((b) => b.addEventListener('click', () => openFrameModal(b.dataset.view, b.dataset.title)));
+    }
   } catch (e) {
     if ($('#attachBox')) $('#attachBox').innerHTML = `<p class="sev-error">${esc(e.message)}</p>`;
   }
@@ -362,17 +415,33 @@ async function loadAttachments() {
 
 function attachmentsHtml(a) {
   const rows = a.items.map((i) => `<tr>
-      <td>${esc(dt(i.receivedAt) || i.receivedAt)}</td><td>${esc(i.label)}</td>
+      <td>${esc(dt(i.receivedAt) || i.receivedAt)}</td><td>${esc(i.label)}</td><td class="mono">${esc(i.sender || '')}</td>
+      <td class="num">${i.size ? `${(i.size / 1024).toFixed(1)} KB` : ''}</td>
       <td class="mono">${esc(i.action || '')}</td><td class="mono">${esc(i.documentType || '')}</td>
-      <td class="wrap"><a class="btn sm" href="${esc(i.view)}" target="_blank" rel="noopener">View</a>
+      <td class="wrap"><button class="btn sm" data-view="${esc(i.view)}" data-title="${esc(i.label)}">View</button>
         <a class="btn sm" href="${esc(i.download)}">Download</a></td></tr>`).join('');
   return `<div class="toolbar">
-      <a class="btn" href="${esc(a.invoice.display)}" target="_blank" rel="noopener">Display invoice (HTML)</a>
+      <a class="btn" href="${esc(a.invoice.display)}" target="_blank" rel="noopener">Invoice (HTML, printable)</a>
       <a class="btn" href="${esc(a.invoice.download)}">Download invoice (.html)</a></div>
     ${a.items.length
-      ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Attachment</th><th>Action</th><th>Document type</th><th></th></tr></thead>
+      ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Attachment</th><th>Sender</th><th class="num">Size</th><th>Action</th><th>Document type</th><th></th></tr></thead>
          <tbody>${rows}</tbody></table></div>`
       : '<p class="muted">SAP DRC has not pushed anything for this document yet.</p>'}`;
+}
+
+// The FTA's verdict and its rule messages, on the Overview and Validation tabs.
+function ftaNotice(d) {
+  const fta = d.fta;
+  if (!fta) return '';
+  if (fta.responseCode === 'AP') {
+    return `<div class="card"><strong>Accepted by the FTA</strong> · MLS <span class="mono">${esc(fta.mlsId || '')}</span>
+      <div class="muted">${esc(dt(fta.receivedAt) || '')} · the document is final</div></div>`;
+  }
+  if (fta.responseCode !== 'RE') return '';
+  return `<div class="card"><h3 class="sev-error">Rejected by the FTA</h3>
+    <p class="muted">${esc(dt(fta.receivedAt) || '')} · one message per rule. The document is final here; a correction must be issued separately.</p>
+    <div class="table-wrap"><table><thead><tr><th>Rule</th><th>Message</th></tr></thead>
+    <tbody>${(fta.messages || []).map((m) => `<tr><td class="mono">${esc(m.code)}</td><td class="wrap">${esc(m.message)}</td></tr>`).join('')}</tbody></table></div></div>`;
 }
 
 function renderDrawer() {
@@ -382,7 +451,10 @@ function renderDrawer() {
   const op = can('operator');
   const errs = d.validation.filter((m) => m.severity === 'error').length;
   const tabs = [['overview', 'Overview'], ['validation', `Validation (${d.validation.length})`], ['payload', 'Payload'], ['authority', 'Authority response'], ['attachments', 'Attachments'], ['history', `History (${d.history.length})`]];
-  if (op && a.has('edit')) tabs.push(['edit', 'Edit & reprocess']);
+  // After the FTA's verdict the actions that would move the document back are disabled, with the reason.
+  const lock = d.ftaLock;
+  const lockAttr = lock ? ` disabled title="${esc(lock.reason)}"` : '';
+  if (op && a.has('edit') && !lock) tabs.push(['edit', 'Edit & reprocess']);
 
   $('#drawerBody').innerHTML = `
     <div class="page-head" style="margin:0">
@@ -391,9 +463,9 @@ function renderDrawer() {
       <div class="toolbar">
         ${op && a.has('submit') ? '<button class="btn primary" data-act="submit">Submit</button>' : ''}
         ${op && a.has('refresh') ? '<button class="btn" data-act="refresh">Check status</button>' : ''}
-        ${op && a.has('apply-fixes') ? '<button class="btn" data-act="apply-fixes">Apply suggested fixes</button>' : ''}
-        ${op && a.has('revalidate') ? '<button class="btn" data-act="revalidate">Revalidate</button>' : ''}
-        ${op && a.has('cancel') ? '<button class="btn danger" data-act="cancel">Cancel at authority</button>' : ''}
+        ${op && a.has('apply-fixes') ? `<button class="btn" data-act="apply-fixes"${lockAttr}>Apply suggested fixes</button>` : ''}
+        ${op && a.has('revalidate') ? `<button class="btn" data-act="revalidate"${lockAttr}>Revalidate</button>` : ''}
+        ${op && a.has('cancel') ? `<button class="btn danger" data-act="cancel"${lockAttr}>Cancel at authority</button>` : ''}
         ${op && a.has('discard') ? '<button class="btn danger" data-act="discard">Discard</button>' : ''}
         <button class="btn ghost" id="closeDrawer" aria-label="Close">✕</button>
       </div>
@@ -421,20 +493,25 @@ async function docAction(action) {
     renderDrawer();
     if (state.view === 'cockpit') loadRows();
     // Follow a submission until the authority answers.
-    if (['QUEUED', 'SUBMITTED'].includes(current.status)) pollDrawer(current.id);
+    if (current.status === 'SUBMITTED') pollDrawer(current.id);
   } catch (e) { toast(e.message, true); }
 }
 
-function pollDrawer(id, tries = 20) {
-  setTimeout(async () => {
-    if (!current || current.id !== id || tries <= 0) return;
+// While the document is "Awaiting authority" the open panel refreshes every 10 s. Any other
+// status stops the refresh.
+const DRAWER_REFRESH_MS = 10000;
+let drawerTimer = null;
+function pollDrawer(id) {
+  clearTimeout(drawerTimer);
+  drawerTimer = setTimeout(async () => {
+    if (!current || current.id !== id) return;
     const d = await api(`/api/documents/${encodeURIComponent(id)}`).catch(() => null);
     if (!d || !current || current.id !== id) return;
     current = d;
     renderDrawer();
-    if (['QUEUED', 'SUBMITTED'].includes(d.status)) pollDrawer(id, tries - 1);
+    if (d.status === 'SUBMITTED') pollDrawer(id);
     else if (state.view === 'cockpit') loadRows();
-  }, 1200);
+  }, DRAWER_REFRESH_MS);
 }
 
 const party = (p) => `<dl class="kv">
@@ -442,7 +519,7 @@ const party = (p) => `<dl class="kv">
   <dt>Address</dt><dd>${esc([p.address.line1, p.address.city, p.address.state, p.address.postalCode, p.address.country].filter(Boolean).join(', '))}</dd></dl>`;
 
 const TABS = {
-  overview: (d, doc) => `
+  overview: (d, doc) => `${ftaNotice(d)}
     <div class="grid cols-2">
       <div class="card"><h3>Document</h3><dl class="kv">
         <dt>Source system</dt><dd>${esc(d.source_system)} (${esc(d.ingest_channel)})</dd>
@@ -472,9 +549,9 @@ const TABS = {
       <td class="num">${money(l.netAmount)}</td><td class="num">${money(l.declaredTaxAmount ?? l.taxAmount)}${l.declaredTaxAmount != null && Math.abs(l.declaredTaxAmount - l.taxAmount) > 0.01 ? ` <span class="sev-error" title="Calculated: ${money(l.taxAmount)}">≠</span>` : ''}</td></tr>`).join('')}
     </tbody></table></div>`,
 
-  validation: (d) => (d.validation.length
+  validation: (d) => ftaNotice(d) + (d.validation.length
     ? `${d.validation.some((m) => m.fix) ? `<p class="muted">Suggested fixes only touch identifiers, date format and TRN spacing — never amounts, quantities, party or VAT data.
-        ${can('operator') && d.allowedActions.includes('apply-fixes') ? '<button class="btn sm primary" data-act="apply-fixes">Apply suggested fixes</button>' : ''}</p>` : ''}
+        ${can('operator') && d.allowedActions.includes('apply-fixes') && !d.ftaLock ? '<button class="btn sm primary" data-act="apply-fixes">Apply suggested fixes</button>' : ''}</p>` : ''}
       <div class="table-wrap"><table><thead><tr><th>Severity</th><th>Rule</th><th>Field</th><th>Message</th><th>Suggested fix</th></tr></thead><tbody>
       ${d.validation.map((m) => `<tr><td class="sev-${esc(m.severity)}">${esc(m.severity)}</td><td class="mono">${esc(m.code)}</td><td class="mono">${esc(m.field)}</td><td class="wrap">${esc(m.message)}</td><td class="wrap">${m.fix ? esc(m.fix.description) : ''}</td></tr>`).join('')}
       </tbody></table></div>`

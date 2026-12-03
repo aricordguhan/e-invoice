@@ -41,7 +41,7 @@ const VARIABLES = [
   'WORKER_INTERVAL_MS', 'RETRY_BASE_MS',
   ...Object.values(CONNECTOR_VARS).flatMap((p) => [`${p}_BASE_URL`, `${p}_CLIENT_ID`, `${p}_CLIENT_SECRET`]),
   'DRC_BASE_URL', 'DRC_TOKEN_URL', 'DRC_CLIENT_ID', 'DRC_CLIENT_SECRET',
-  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_TOKEN', 'DRC_PUSH_SYSTEM_ID', 'DRC_PUSH_REPLY', 'DRC_CATCH_ALL',
+  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_TOKEN', 'DRC_PUSH_SYSTEM_ID', 'DRC_PUSH_REPLY', 'DRC_PUSH_DEBUG', 'DRC_CATCH_ALL', 'DRC_UUID_MODE',
 ];
 
 const DEFAULT_ENV_FILE = path.join(ROOT, '.env');
@@ -97,10 +97,18 @@ function loadConfig(options = {}) {
   const drcCountries = (vars.DRC_COUNTRIES || '').split(',').map((c) => c.trim().toUpperCase()).filter(Boolean);
   if (drcCountries.some((c) => !/^[A-Z]{2}$/.test(c))) throw new ConfigError('DRC_COUNTRIES must be two-letter country codes separated by commas, e.g. AE');
 
-  // How /api/v1/drc/push answers SAP DRC: soap (default), soap-full or empty. See app.js.
-  // envelope (default): HTTP 200 with an empty SOAP envelope. soap / soap-full / empty: see app.js.
-  const drcPushReply = (vars.DRC_PUSH_REPLY || 'envelope').toLowerCase();
-  if (!['envelope', 'soap', 'soap-full', 'empty'].includes(drcPushReply)) throw new ConfigError('DRC_PUSH_REPLY must be "envelope", "soap", "soap-full" or "empty"');
+  // How /api/v1/drc/push answers SAP DRC. See the reply modes in app.js (sendDrcReply).
+  // response (default): HTTP 200, text/xml, a DcpPushServiceResponse inside the SOAP envelope.
+  const DRC_PUSH_REPLY_MODES = ['response', 'soap', 'soap-full', 'envelope', 'empty'];
+  const drcPushReply = (vars.DRC_PUSH_REPLY || 'response').toLowerCase();
+  if (!DRC_PUSH_REPLY_MODES.includes(drcPushReply)) throw new ConfigError('DRC_PUSH_REPLY must be "response", "soap", "soap-full", "envelope" or "empty"');
+  // DRC_PUSH_DEBUG=1 adds the request headers to the [drc push-in] log (secrets stay redacted).
+  if (vars.DRC_PUSH_DEBUG !== undefined && !['0', '1'].includes(vars.DRC_PUSH_DEBUG)) throw new ConfigError('DRC_PUSH_DEBUG must be 0 or 1');
+  const drcPushDebug = vars.DRC_PUSH_DEBUG === '1';
+  // SBDH InstanceIdentifier and UBL cbc:UUID in SOAP mode (testing only; see authority/drc.js).
+  const DRC_UUID_MODES = ['hash', 'instance', 'omit'];
+  const drcUuidMode = (vars.DRC_UUID_MODE || 'hash').toLowerCase();
+  if (!DRC_UUID_MODES.includes(drcUuidMode)) throw new ConfigError('DRC_UUID_MODE must be "hash", "instance" or "omit"');
 
   // Token in the push URL (/api/v1/drc/push/:token), for SAP pushes that send no Authorization header.
   // Long and random, like the other secrets. Optional list of the systemid values allowed with it.
@@ -181,6 +189,8 @@ function loadConfig(options = {}) {
       pushToken: vars.DRC_PUSH_TOKEN || null,
       pushSystemIds: drcPushSystemIds,
       pushReply: drcPushReply,
+      pushDebug: drcPushDebug,
+      uuidMode: drcUuidMode,
       // Diagnostic catch-all for unhandled requests (see drc-catch.js). Off unless DRC_CATCH_ALL=1.
       catchAll: drcCatchAll,
     },

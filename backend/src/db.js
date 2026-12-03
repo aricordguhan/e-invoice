@@ -95,6 +95,28 @@ CREATE TABLE IF NOT EXISTS drc_pushes (
   document_id TEXT
 );
 
+-- Documents SAP DRC pushed to us (CREATE / Invoice): incoming, never submitted by us.
+-- One row per push; linked_document_id is set when our own outgoing document has the same number.
+CREATE TABLE IF NOT EXISTS incoming_documents (
+  id TEXT PRIMARY KEY,
+  push_id INTEGER NOT NULL UNIQUE,
+  direction TEXT NOT NULL DEFAULT 'IN',
+  status TEXT NOT NULL DEFAULT 'RECEIVED',
+  received_at TEXT NOT NULL,
+  doc_number TEXT,
+  issue_date TEXT,
+  currency TEXT,
+  seller_tax_id TEXT,
+  seller_name TEXT,
+  buyer_tax_id TEXT,
+  buyer_name TEXT,
+  net_amount REAL,
+  tax_amount REAL,
+  gross_amount REAL,
+  linked_document_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_incoming_number ON incoming_documents(doc_number);
+
 -- Requests caught by the diagnostic catch-all (DRC_CATCH_ALL=1), kept for download.
 CREATE TABLE IF NOT EXISTS drc_catch (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -197,6 +219,26 @@ const MYSQL_TABLES = [
     actor VARCHAR(128) NOT NULL,
     created_at VARCHAR(40) NOT NULL
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  `CREATE TABLE IF NOT EXISTS incoming_documents (
+    id VARCHAR(40) NOT NULL PRIMARY KEY,
+    push_id BIGINT NOT NULL,
+    direction VARCHAR(4) NOT NULL DEFAULT 'IN',
+    status VARCHAR(16) NOT NULL DEFAULT 'RECEIVED',
+    received_at VARCHAR(40) NOT NULL,
+    doc_number VARCHAR(120),
+    issue_date VARCHAR(20),
+    currency VARCHAR(8),
+    seller_tax_id VARCHAR(64),
+    seller_name VARCHAR(255),
+    buyer_tax_id VARCHAR(64),
+    buyer_name VARCHAR(255),
+    net_amount DOUBLE,
+    tax_amount DOUBLE,
+    gross_amount DOUBLE,
+    linked_document_id VARCHAR(40),
+    UNIQUE KEY uq_incoming_push (push_id),
+    KEY idx_incoming_number (doc_number)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   `CREATE TABLE IF NOT EXISTS drc_catch (
     id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
     at VARCHAR(40) NOT NULL,
@@ -266,6 +308,7 @@ function openDb(file) {
   for (const [name, def] of DRC_PUSH_COLUMNS) {
     if (!havePush.has(name)) db.exec(`ALTER TABLE drc_pushes ADD COLUMN ${name} ${def}`);
   }
+  for (const sql of DRC_PUSH_INDEXES) db.exec(sql);
   const haveUser = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
   for (const [name, def] of USER_COLUMNS) {
     if (!haveUser.has(name)) db.exec(`ALTER TABLE users ADD COLUMN ${name} ${def}`);
@@ -280,12 +323,30 @@ const DRC_PUSH_COLUMNS = [
   ['systemid', 'TEXT'],
   ['partnerid', 'TEXT'],
   ['length', 'INTEGER'],
+  // Idempotency: sha256 of Action, DocumentType, DocumentId, DocumentName and the decoded content.
+  ['dedupe_key', 'TEXT'],
+  // The first push with the same dedupe_key (set on re-sent copies; they change nothing).
+  ['duplicate_of', 'INTEGER'],
+  // What the push carries: DELIVERY_RECEIPT, TDD_RECEIPT, BUYER_MLS, FTA_MLS, INCOMING_INVOICE, ERROR, UNKNOWN.
+  ['kind', 'TEXT'],
+  ['decoded_content', 'TEXT'],
+  ['document_name', 'TEXT'],
+  ['action', 'TEXT'],
 ];
 const MYSQL_DRC_PUSH_COLUMNS = [
   ['systemid', 'VARCHAR(255) NULL'],
   ['partnerid', 'VARCHAR(255) NULL'],
   ['length', 'BIGINT NULL'],
+  ['dedupe_key', 'VARCHAR(64) NULL'],
+  ['duplicate_of', 'BIGINT NULL'],
+  ['kind', 'VARCHAR(40) NULL'],
+  ['decoded_content', 'LONGTEXT NULL'],
+  ['document_name', 'VARCHAR(255) NULL'],
+  ['action', 'VARCHAR(80) NULL'],
 ];
+// Indexes created after their columns exist (SQLite: idempotent; MySQL: ignored when present).
+const DRC_PUSH_INDEXES = ['CREATE INDEX IF NOT EXISTS idx_push_dedupe ON drc_pushes(dedupe_key)'];
+const MYSQL_DRC_PUSH_INDEXES = ['CREATE INDEX idx_push_dedupe ON drc_pushes (dedupe_key)', 'CREATE INDEX idx_push_name ON drc_pushes (document_name)'];
 
 // Columns added to users after the first release. Existing databases get them
 // by migration; new ones get them the same way, right after the table exists.
@@ -366,6 +427,9 @@ async function openMysql(settings, { log = console.log } = {}) {
   const havePush = new Set((await query("SELECT COLUMN_NAME AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'drc_pushes'")).map((r) => r.n));
   for (const [name, def] of MYSQL_DRC_PUSH_COLUMNS) {
     if (!havePush.has(name)) await query(`ALTER TABLE drc_pushes ADD COLUMN ${name} ${def}`);
+  }
+  for (const sql of MYSQL_DRC_PUSH_INDEXES) {
+    try { await query(sql); } catch (e) { if (e.code !== 'ER_DUP_KEYNAME') throw e; }
   }
   const have = new Set((await query('SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()')).map((r) => r.n));
   for (const [name, sql] of Object.entries(MYSQL_TRIGGERS)) {

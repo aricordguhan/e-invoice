@@ -6,9 +6,10 @@ const { createAuthority } = require('./authority');
 const { listPacks } = require('./countries');
 const { COMMON_RULES } = require('./validation');
 const { checkExcel, XLSX_MIME } = require('./excel');
-const { renderInvoiceHtml, prettyXml, xmlViewPage, safeFileBase } = require('./views');
+const { renderInvoiceHtml, prettyXml, xmlViewPage, safeFileBase, readPush } = require('./views');
+const { xmlToDocuments } = require('./xml-import');
 const { createDrcCatch } = require('./drc-catch');
-const { checkPushAuth, checkPushToken, logPushIn, oneLine } = require('./drc-push-in');
+const { checkPushAuth, checkPushToken, logPushIn, oneLine, pushSummary } = require('./drc-push-in');
 
 // Headers for pages that show stored text: scripts are blocked, so only the page's own style runs.
 const DISPLAY_HEADERS = {
@@ -23,14 +24,25 @@ function operationName(body) {
   return inBody ? inBody[1] : /<((?:\w+:)?[\w.-]+)/.exec(xml)?.[1] || null;
 }
 
+// The reply SAP DRC gets for every accepted push (sent in full, before anything is processed):
+const DRC_RESPONSE_XML = '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><ns0:DcpPushServiceResponse xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"/></soap:Body></soap:Envelope>';
+
 // Replies to a SAP DRC push, in the shape chosen by DRC_PUSH_REPLY:
-//   envelope   (default) HTTP 200, text/xml, an empty SOAP envelope: <soap:Body/>
-//   soap       the reply the app sent before the envelope mode (text/xml, soapenv prefix)
+//   response   (default) HTTP 200, "text/xml; charset=UTF-8", the DcpPushServiceResponse above
+//   soap       the reply the app sent before the envelope modes (text/xml, soapenv prefix);
+//              a non-SOAP body gets {"ok":true} as before
 //   soap-full  the same empty DcpPushServiceResponse, with the "soap-env" prefix and the
 //              full Content-Type; for when SAP's push target expects the complete envelope
+//   envelope   HTTP 200, text/xml, an empty SOAP envelope: <soap:Body/>
 //   empty      HTTP 200 with no body
 function sendDrcReply(res, body, mode) {
   if (mode === 'empty') return res.status(200).end();
+  if (mode === 'response') {
+    // Set by hand so the header is exactly "text/xml; charset=UTF-8" (express would rewrite the charset).
+    res.status(200);
+    res.setHeader('Content-Type', 'text/xml; charset=UTF-8');
+    return res.end(DRC_RESPONSE_XML);
+  }
   if (mode === 'envelope') {
     return res.status(200).type('text/xml').send('<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body/></soap:Envelope>');
   }
@@ -45,7 +57,16 @@ function sendDrcReply(res, body, mode) {
   return res.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header/><soapenv:Body><n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style"/></soapenv:Body></soapenv:Envelope>');
 }
 
-const LEGACY_EXCEL_TYPES = ['application/vnd.ms-excel', 'application/vnd.ms-excel.sheet.macroenabled.12', 'application/vnd.ms-excel.sheet.binary.macroenabled.12'];
+// The first invoice in a received UBL document, read like an upload (for its HTML view). null if unreadable.
+function incomingDocumentOf(xml) {
+  try {
+    return xmlToDocuments(xml)[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const LEGACY_EXCEL_TYPES =['application/vnd.ms-excel', 'application/vnd.ms-excel.sheet.macroenabled.12', 'application/vnd.ms-excel.sheet.binary.macroenabled.12'];
 
 const jwt = require('jsonwebtoken');
 const { createUserRoutes } = require('./users');
@@ -91,7 +112,7 @@ function createApp({ db, config }) {
     // On the token path a failed token check is the reason to give; otherwise the Basic-auth reason.
     const reason = result === 503 ? 'DRC_PUSH_USER/DRC_PUSH_PASSWORD and DRC_PUSH_TOKEN are not set'
       : result === 401 ? (token && !token.ok ? token.reason : basic.reason) : null;
-    logPushIn(console.log, req, { info: basic.info, result, reason });
+    logPushIn(console.log, req, { info: basic.info, result, reason, debug: config.drc.pushDebug });
 
     if (handshake) return res.set('x-csrf-token', 'dummy').status(200).end();
     if (result === 503) return res.status(503).json({ error: 'DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD, or DRC_PUSH_TOKEN' });
@@ -99,37 +120,47 @@ function createApp({ db, config }) {
     console.log(`[drc push-in]   accepted by: ${basic.ok ? 'basic auth' : 'token'}`);
     const body = typeof req.body === 'string' ? req.body : '';
     if (req.method !== 'POST') return res.status(200).end();
-    // Logged so the request can be compared with what SAP sends. No base64
-    // content and no credentials: only the header values and the operation name.
+    // Read here for the log and the reply; the store and processing use the same body.
+    const info = readPush(body);
     const systemId = req.get('systemid') || null;
     const partnerId = req.get('partnerid') || null;
-    const operation = operationName(body) || '-';
-    console.log(`[drc push] Content-Type=${req.get('content-type') || '-'} SOAPAction=${req.get('soapaction') || '-'} `
-      + `operation=${operation} bytes=${body.length} reply=${config.drc.pushReply}`);
-    console.log(`[drc push-in]   accepted: systemid=${oneLine(systemId)} partnerid=${oneLine(partnerId)} operation=${operation} bytes=${Buffer.byteLength(body, 'utf8')}`);
-    console.log(`[drc push-in]   body (first 2000 characters of ${body.length}):\n${body.slice(0, 2000)}`);
+    const reply = config.drc.pushReply;
+    const summary = { systemId, action: info.action || '-', documentType: info.documentType || '-', documentId: info.documentId || '-', kind: info.kind, reply };
+    if (config.drc.pushDebug) {
+      console.log(`[drc push] Content-Type=${req.get('content-type') || '-'} SOAPAction=${req.get('soapaction') || '-'} bytes=${Buffer.byteLength(body, 'utf8')}`);
+      console.log(`[drc push-in]   body (first 2000 characters of ${body.length}):\n${body.slice(0, 2000)}`);
+    }
     // Only the INSERT happens before the reply (a cold start should answer SAP quickly).
-    // Matching and status changes follow the reply, and are logged below.
+    // Matching and status changes follow the reply.
     const started = Date.now();
-    const contentType = req.get('content-type') || null;
-    let pushId = null;
+    let stored = null;
     try {
-      pushId = await svc.storeDrcPush({ body, contentType, systemId, partnerId });
+      stored = await svc.storeDrcPush({ body, contentType: req.get('content-type') || null, systemId, partnerId });
     } catch (e) {
       console.error('[drc push] could not store the message:', e.message);
     }
-    sendDrcReply(res, body, config.drc.pushReply);
-    if (pushId === null) {
+    sendDrcReply(res, body, reply);
+    if (stored === null) {
+      console.log(pushSummary({ ...summary, result: 'not-stored' }));
       console.log(`[access] POST /api/v1/drc/push 200 ${Date.now() - started}ms doc=- (not stored)`);
       return;
     }
+    if (stored.duplicateOf !== null) {
+      // SAP re-sent a push it already delivered: stored for the record, nothing else changes.
+      console.log(`[drc push] duplicate of pushId=${stored.duplicateOf} (stored as pushId=${stored.id})`);
+      console.log(pushSummary({ ...summary, result: 'duplicate', duplicate: true }));
+      return;
+    }
     try {
-      const out = await svc.processDrcPush(pushId, { body, contentType });
+      const out = await svc.processDrcPush(stored.id, { body, contentType: req.get('content-type') || null });
       const docNumber = await svc.docNumberOf(out.documentId);
-      console.log(`[access] POST /api/v1/drc/push 200 ${Date.now() - started}ms doc=${docNumber || '-'} push=${pushId}`);
+      if (out.result === 'unmatched') console.warn(`[drc push] no document matches DocumentId=${summary.documentId} DocumentName=${info.documentName || '-'}; kept under "Unmatched pushes"`);
+      console.log(pushSummary({ ...summary, result: out.result }));
+      console.log(`[access] POST /api/v1/drc/push 200 ${Date.now() - started}ms doc=${docNumber || '-'} push=${stored.id}`);
     } catch (e) {
       // The raw body is already stored, so nothing received is lost.
       console.error('[drc push] could not process the message (raw body kept):', e.message);
+      console.log(pushSummary({ ...summary, result: 'error' }));
     }
   };
   // Express 4 does not catch a rejected async handler: errors go to next() so the request is answered.
@@ -358,6 +389,18 @@ function createApp({ db, config }) {
   app.get('/api/drc/pushes/:id/download', viewer, wrap(async (req, res) => {
     const f = await svc.drcPushFile(Number(req.params.id));
     res.set('Content-Disposition', `attachment; filename="${f.fileName}"`).type('application/xml').send(f.xml);
+  }));
+  // Pushes that did not match any of our documents, and the incoming documents SAP DRC delivered to us.
+  app.get('/api/drc/unmatched', viewer, wrap(async () => (await svc.unmatchedPushes()).map((p) => ({ ...p, view: `/api/drc/pushes/${p.id}/view`, download: `/api/drc/pushes/${p.id}/download` }))));
+  app.get('/api/incoming', viewer, wrap(async () => (await svc.listIncoming()).map((i) => ({
+    ...i, pushView: `/api/drc/pushes/${i.push_id}/view`, invoice: `/api/incoming/${encodeURIComponent(i.id)}/invoice.html`,
+  }))));
+  // The received invoice as a printable HTML page (same layout as our own invoices).
+  app.get('/api/incoming/:id/invoice.html', viewer, wrap(async (req, res) => {
+    const xml = await svc.incomingXml(req.params.id);
+    const doc = incomingDocumentOf(xml);
+    if (!doc) throw new ActionError('The received invoice could not be read', 422);
+    res.set(DISPLAY_HEADERS).type('html').send(renderInvoiceHtml(doc, { id: req.params.id, status: 'RECEIVED' }));
   }));
   // Everything DRC pushed for one document (TDD, FTA response, delivery, receipts, errors).
   app.get('/api/documents/:id/attachments', viewer, wrap(async (req) => {

@@ -175,6 +175,122 @@ ${pay}
 </div></body></html>`;
 }
 
+// ---- SAP DRC push: full read, kind and MLS -----------------------------------
+
+// Element text, namespace-tolerant: <cbc:ID>, <ID> and <ns1:ID> all match "ID".
+// Returns the first match or null. The element is matched by local name only.
+const localText = (name, src) => {
+  const m = new RegExp(`<(?:[\\w.-]+:)?${name}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w.-]+:)?${name}>`).exec(src || '');
+  return m ? m[1].trim() : null;
+};
+// All blocks of one element (by local name), as their inner XML.
+const localBlocks = (name, src) => [...String(src || '').matchAll(new RegExp(`<(?:[\\w.-]+:)?${name}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w.-]+:)?${name}>`, 'g'))].map((m) => m[1]);
+
+// The business XML inside a DcpPushService <Content>: base64, possibly split over lines.
+function decodePushContent(raw) {
+  if (!raw) return '';
+  try { return Buffer.from(String(raw).replace(/\s+/g, ''), 'base64').toString('utf8'); } catch { return ''; }
+}
+
+// Kinds of push, as stored in drc_pushes.kind and shown in the Attachments tab.
+const PUSH_KIND = {
+  DELIVERY_RECEIPT: 'Delivery receipt',
+  TDD_RECEIPT: 'TDD receipt',
+  BUYER_MLS: 'Buyer MLS',
+  FTA_MLS: 'FTA MLS',
+  INCOMING_INVOICE: 'Incoming invoice',
+  ERROR: 'Error document',
+  UNKNOWN: 'SAP DRC message',
+};
+const FTA_SENDER = /^000773/;
+
+// Reads one DcpPushService call completely: the fields used for matching, the decoded
+// business XML, its size and the kind of message. Works on the body as SAP sends it.
+function readPush(body) {
+  const xml = String(body || '');
+  const action = localText('Action', xml);
+  const documentType = localText('DocumentType', xml);
+  const documentId = localText('DocumentId', xml);
+  const documentName = localText('DocumentName', xml);
+  const content = decodePushContent(localText('Content', xml));
+  const info = {
+    action, documentType, documentId, documentName, content,
+    bytes: Buffer.byteLength(content, 'utf8'),
+    root: (/<((?:[\w.-]+:)?[\w.-]+)/.exec(content.replace(/<\?xml[^>]*\?>/, '')) || [])[1]?.replace(/^[\w.-]+:/, '') || null,
+    sender: (/<(?:[\w.-]+:)?SenderParty\b[^>]*>[\s\S]*?<(?:[\w.-]+:)?EndpointID[^>]*>([^<]*)</.exec(content) || [])[1] || '',
+    receiptFrom: (/<(?:[\w.-]+:)?Receipt[\s>][\s\S]*?<(?:[\w.-]+:)?From>([^<]*)<\/(?:[\w.-]+:)?From>/.exec(content) || [])[1] || null,
+  };
+  info.kind = classifyPush(info);
+  return info;
+}
+
+// Kind of a push: from the action and document type first, then from the content.
+function classifyPush(info) {
+  const action = info.action || '';
+  const type = info.documentType || '';
+  const content = info.content || '';
+  if (/ERR/i.test(action) || /<(?:[\w.-]+:)?Error[\s>]/.test(content)) return 'ERROR';
+  if (/MessageLevelResponse/i.test(type) || /<(?:[\w.-]+:)?ApplicationResponse\b/.test(content)) {
+    return FTA_SENDER.test(info.sender || '') ? 'FTA_MLS' : 'BUYER_MLS';
+  }
+  if (/^CREATE$/i.test(action) && (/^Invoice$/i.test(type) || /^(Invoice|CreditNote)$/.test(info.root || ''))) return 'INCOMING_INVOICE';
+  // Receipts of a known action. The AS4 receipt says which hop delivered it (C3 = the buyer's
+  // access point, C5 = the FTA); the action decides when the receipt does not say.
+  if (/^(SEND|MAP_AND_SEND_TDD)$/i.test(action)) {
+    if (info.receiptFrom === 'C5') return 'TDD_RECEIPT';
+    if (info.receiptFrom === 'C3') return 'DELIVERY_RECEIPT';
+    return /^SEND$/i.test(action) ? 'DELIVERY_RECEIPT' : 'TDD_RECEIPT';
+  }
+  return 'UNKNOWN';
+}
+
+// A Message Level Response (UBL ApplicationResponse). Namespace-tolerant. Returns the
+// sender, the response code (AB, AP, RE), the rule messages (one per status reason,
+// with its code, e.g. ibr-tdd-58), the other descriptions, and the referenced ID.
+function parseMls(xml) {
+  const src = String(xml || '');
+  const sender = (localBlocks('SenderParty', src)[0] && localText('EndpointID', localBlocks('SenderParty', src)[0])) || '';
+  const responseBlock = localBlocks('DocumentResponse', src)[0] || src;
+  const responseCode = localText('ResponseCode', responseBlock) || '';
+  const rules = [];
+  for (const status of localBlocks('Status', src)) {
+    const text = localText('StatusReason', status);
+    const code = localText('StatusReasonCode', status);
+    if (text || code) rules.push({ code: code || ((/\[([^\]]+)\]/.exec(text || '') || [])[1] || null), text: text || code });
+  }
+  const descriptions = localBlocks('Description', src).map((d) => d.replace(/<[^>]+>/g, '').trim()).filter(Boolean);
+  const reference = localText('ID', localBlocks('DocumentReference', src)[0] || '') || null;
+  return { sender, responseCode, rules, descriptions, reference };
+}
+
+// Human-readable kind label for the attachments list.
+const kindLabel = (kind) => PUSH_KIND[kind] || PUSH_KIND.UNKNOWN;
+
+// The fields an incoming invoice is listed by (UBL Invoice / CreditNote). Missing values are null.
+function incomingFields(xml) {
+  const src = String(xml || '');
+  const party = (name) => {
+    const block = localBlocks(name, src)[0] || '';
+    return {
+      taxId: localText('EndpointID', block) || localText('CompanyID', block) || null,
+      name: localText('RegistrationName', block) || localText('Name', block) || null,
+    };
+  };
+  const monetary = localBlocks('LegalMonetaryTotal', src)[0] || '';
+  const num = (v) => (v === null || v === '' || Number.isNaN(Number(v)) ? null : Number(v));
+  return {
+    docNumber: localText('ID', src),
+    issueDate: localText('IssueDate', src),
+    currency: localText('DocumentCurrencyCode', src),
+    seller: party('AccountingSupplierParty'),
+    buyer: party('AccountingCustomerParty'),
+    net: num(localText('TaxExclusiveAmount', monetary)),
+    gross: num(localText('TaxInclusiveAmount', monetary)),
+    tax: num(localText('TaxAmount', localBlocks('TaxTotal', src)[0] || '')),
+  };
+}
+
 module.exports = {
   escapeHtml, parsePush, drcPushLabel, attachmentFileName, safeFileBase, prettyXml, renderInvoiceHtml, xmlViewPage,
+  readPush, classifyPush, parseMls, kindLabel, decodePushContent, localText, incomingFields, PUSH_KIND,
 };

@@ -25,6 +25,11 @@ function startupWarnings(config, { appDir = APP_DIR } = {}) {
   if (!hasBasic && !config.drc?.pushToken) {
     warnings.push('DRC_PUSH_USER and DRC_PUSH_PASSWORD, and DRC_PUSH_TOKEN, are not set: SAP DRC pushes to /api/v1/drc/push will be refused (HTTP 503).');
   }
+  // The token alone admits any caller who knows it; the systemid list narrows that to the SAP systems that push.
+  if (config.drc?.pushToken && !(config.drc?.pushSystemIds || []).length) {
+    warnings.push('DRC_PUSH_SYSTEM_ID is empty: the push token is accepted with any systemid header. '
+      + 'Set it to the systemid values SAP DRC sends (comma-separated).');
+  }
 
   return warnings;
 }

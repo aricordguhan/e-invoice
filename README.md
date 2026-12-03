@@ -285,7 +285,7 @@ DRC's status words are mapped to Accepted / Rejected / pending in
 In SOAP mode (`DRC_PROTOCOL=soap`) the app does not poll: DRC's result arrives as
 a push to `/api/v1/drc/push`. A Schematron rejection from DRC is shown per rule, and the
 document is set to Rejected (not retried). While a document waits for the FTA,
-the cockpit shows the latest SAP milestone (for example "Delivered to buyer").
+the cockpit shows the latest SAP milestone (for example "Delivered to buyer access point").
 
 SAP can authenticate a push in either of two ways, and a push is accepted if either
 one matches:
@@ -298,20 +298,40 @@ one matches:
   A wrong token or systemid gets HTTP 401, and nothing is stored.
 
 Every accepted push is stored in full in `drc_pushes` (received time, `systemid`,
-`partnerid`, content type, length in bytes, body). Each accepted push is logged with
-its operation name and the first 2000 characters of the body. The token never
-appears in the log: the path is logged as `/api/v1/drc/push/<redacted>`.
-Note that the body is business data, and SAP's `Content` element is base64, so
-the logged text can contain invoice content. Keep the log output private.
+`partnerid`, content type, length, body, plus the decoded content, its kind, its
+DocumentName and a dedupe key). Each push writes one summary line to the log:
+`[drc push] time=… systemid=… action=… documentType=… documentId=… kind=… result=… reply=… duplicate=yes|no`.
+The token never appears in the log: the path is logged as `/api/v1/drc/push/<redacted>`.
 
-`DRC_PUSH_REPLY` sets the answer to SAP's push: `envelope` (default: HTTP 200,
-`text/xml`, an empty `<soap:Envelope>` with `<soap:Body/>`), `soap` (the empty
-`DcpPushServiceResponse` the app sent before), `soap-full` (the full SOAP 1.1
-envelope with the `soap-env` prefix and a `charset` on the content type) or
-`empty` (HTTP 200, no body). The app already receives the pushes, so when SAP
-still shows "Failed to push", the reply is the likely cause: try `soap-full` first
-(it matches the reply of SAP's generated ABAP service), then `empty`. Each push is
-logged with its Content-Type, SOAPAction and operation name.
+Re-sent copies of a push (same Action, DocumentType, DocumentId, DocumentName and
+content) are stored with `duplicate_of` set and change nothing: no history events,
+no attachments, no status changes. Pushes that match none of our documents are listed
+on the dashboard under "Unmatched SAP DRC pushes". Incoming invoices (`CREATE` /
+`Invoice`) are stored as incoming documents (`incoming_documents`, status RECEIVED);
+they are never submitted by this app.
+
+`DRC_PUSH_REPLY` sets the answer to SAP's push. `response` (default) is HTTP 200,
+`text/xml; charset=UTF-8`, and the `DcpPushServiceResponse` inside a SOAP envelope.
+The other modes are `soap` (the reply the app sent before), `soap-full` (the full
+SOAP 1.1 envelope with the `soap-env` prefix), `envelope` (an empty `<soap:Body/>`)
+and `empty` (HTTP 200, no body). If SAP still shows "Failed to push" for CREATE
+pushes, try the other modes in that order.
+
+`DRC_PUSH_DEBUG=1` also logs every request header (secrets redacted) and the first
+2000 characters of each body. Bodies are business data (SAP's `Content` is base64),
+so keep the log private. Leave it off in normal operation.
+
+Once the FTA has given its verdict on a document (a Message Level Response from
+`000773`, accepted or rejected), the document is final in this app: revalidate,
+edit, resubmit and cancel are refused with HTTP 409, and the buttons are disabled
+with the reason. A "create correction" flow does not exist yet. The same document
+number is not submitted again once another document has an FTA verdict.
+
+`DRC_UUID_MODE` (testing only, SOAP mode) sets the UUID the SBDH and the UBL document
+carry: `hash` (default: the app's own UUID in `cbc:UUID`), `instance` (the SBDH
+InstanceIdentifier is also the `cbc:UUID`) or `omit` (no `cbc:UUID`, as SAP S/4
+sends it). The value used is stored with the document. It is for finding out why
+buyer-side S/4 systems do not get the TDD result.
 
 At start-up the app warns if `DATABASE_PATH` is inside the app folder (Hostinger
 overwrites that folder on each deployment) or if neither the Basic-auth pair nor

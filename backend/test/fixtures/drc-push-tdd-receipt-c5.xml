@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>
+<ns0:DcpPushService xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style">
+  <Action>MAP_AND_SEND_TDD</Action>
+  <AltPartnerId>SYNTHETIC-PARTNER</AltPartnerId>
+  <Country>AE</Country>
+  <Document>
+    <DocumentId>FIX-0001</DocumentId>
+    <DocumentType>Response</DocumentType>
+    <DocumentName>5F0A2C9E7B1D4E8FA3C6D2B9E1F07A44</DocumentName>
+    <ContentType>application/xml</ContentType>
+    <SchemaVersion>2.1</SchemaVersion>
+    <Content>
+      PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPERlbGl2ZXJ5UmVwb3J0IHht
+      bG5zPSJ1cm46ZXhhbXBsZTphczQ6cmVjZWlwdCI+PFJlY2VpcHQ+PEZyb20+QzU8L0Zyb20+PE1l
+      c3NhZ2VJZD5TWU4tTVNHLTJAZXhhbXBsZS50ZXN0PC9NZXNzYWdlSWQ+PFRpbWVzdGFtcD4yMDI2
+      LTEyLTAxVDEwOjAwOjA1WjwvVGltZXN0YW1wPjwvUmVjZWlwdD48L0RlbGl2ZXJ5UmVwb3J0Pgo=
+    </Content>
+  </Document>
+</ns0:DcpPushService>
+</soap:Body></soap:Envelope>

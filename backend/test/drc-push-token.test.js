@@ -14,7 +14,8 @@ const BOTH_ENV = { ...TOKEN_ENV, DRC_PUSH_USER: PUSH_USER, DRC_PUSH_PASSWORD: PU
 const PARTNER = '6b1e1f0e-2d3c-4a5b-8c9d-0e1f2a3b4c5d';
 const XML = '<soapenv:Envelope><soapenv:Body><n0:DcpPushService xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style">'
   + '<Action>SEND</Action><DocumentId>NONE</DocumentId><Content>PHg+PC94Pg==</Content></n0:DcpPushService></soapenv:Body></soapenv:Envelope>';
-const EMPTY_ENVELOPE = '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body/></soap:Envelope>';
+// The default reply (DRC_PUSH_REPLY=response): the DcpPushServiceResponse inside the SOAP envelope.
+const RESPONSE_XML = '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><ns0:DcpPushServiceResponse xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"/></soap:Body></soap:Envelope>';
 
 // Runs fn while capturing console output.
 async function capture(fn) {
@@ -38,7 +39,7 @@ test('a valid token with an allowed systemid is accepted: 200, empty envelope, s
     const logs = await capture(async () => { r = await onToken(t); });
     assert.equal(r.status, 200);
     assert.match(r.headers.get('content-type'), /^text\/xml/);
-    assert.equal(await r.text(), EMPTY_ENVELOPE);
+    assert.equal(await r.text(), RESPONSE_XML);
     const [row] = rows(t);
     assert.equal(row.systemid, SYSTEM_ID);
     assert.equal(row.partnerid, PARTNER);
@@ -47,27 +48,30 @@ test('a valid token with an allowed systemid is accepted: 200, empty envelope, s
     assert.equal(row.content_type, 'text/xml; charset=utf-8');
     assert.ok(row.received_at);
     assert.ok(logs.includes('accepted by: token'), logs);
-    assert.ok(logs.includes(`accepted: systemid=${SYSTEM_ID} partnerid=${PARTNER} operation=n0:DcpPushService`), logs);
+    assert.ok(logs.includes(`[drc push] time=`) && logs.includes(`systemid=${SYSTEM_ID} action=SEND documentType=- documentId=NONE`), logs);
   } finally {
     t.close();
   }
 });
 
-test('the log shows the operation, the first 2000 characters of the body, and the path with the token redacted', async () => {
-  const t = await startTestServer(TOKEN_ENV);
+test('the summary line shows the action and document; with DRC_PUSH_DEBUG=1 the body start too; the token is redacted', async () => {
+  const t = await startTestServer({ ...TOKEN_ENV, DRC_PUSH_DEBUG: '1' });
   try {
     const long = `${XML}<Pad>${'x'.repeat(3000)}</Pad>`;
     const logs = await capture(async () => { await (await pushTo(t, `/api/v1/drc/push/${TOKEN}`, { headers: { systemid: SYSTEM_ID, partnerid: PARTNER }, body: long })).text(); });
     assert.ok(logs.includes('POST /api/v1/drc/push/<redacted> '), logs);
     assert.ok(!logs.includes(TOKEN), 'the token reached the log');
-    assert.ok(logs.includes('[drc push] Content-Type=text/xml; charset=utf-8 SOAPAction=- operation=n0:DcpPushService'), logs);
+    const lines = logs.split('\n');
+    assert.ok(lines.some((l) => /^\[drc push\] Content-Type=text\/xml; charset=utf-8 SOAPAction=- bytes=\d+$/.test(l)), logs);
+    assert.ok(lines.some((l) => l.startsWith('[drc push] time=') && l.includes(`systemid=${SYSTEM_ID} action=SEND documentType=- documentId=NONE`)
+      && l.includes('reply=response duplicate=no')), logs);
   } finally {
     t.close();
   }
 });
 
 test('the body log is the first 2000 characters only', async () => {
-  const t = await startTestServer(TOKEN_ENV);
+  const t = await startTestServer({ ...TOKEN_ENV, DRC_PUSH_DEBUG: '1' });
   try {
     const big = `<soapenv:Envelope><soapenv:Body><Op>${'a'.repeat(5000)}</Op></soapenv:Body></soapenv:Envelope>`;
     const logs = await capture(async () => { await (await pushTo(t, `/api/v1/drc/push/${TOKEN}`, { headers: { systemid: SYSTEM_ID }, body: big })).text(); });
@@ -158,7 +162,7 @@ test('Basic auth still works on /api/v1/drc/push, and on the token path', async 
   try {
     let r = await pushTo(t, '/api/v1/drc/push', { headers: { Authorization: BASIC } });
     assert.equal(r.status, 200);
-    assert.equal(await r.text(), EMPTY_ENVELOPE);
+    assert.equal(await r.text(), RESPONSE_XML);
 
     // Basic is accepted on the token path too, with or without a systemid.
     r = await pushTo(t, '/api/v1/drc/push/not-the-token', { headers: { Authorization: BASIC } });
@@ -231,7 +235,7 @@ test('a push that the parser does not recognise is still stored and answered 200
     const odd = '<Something xmlns="urn:example"><Field>value</Field></Something>';
     const r = await pushTo(t, `/api/v1/drc/push/${TOKEN}`, { headers: { systemid: SYSTEM_ID }, body: odd });
     assert.equal(r.status, 200);
-    assert.equal(await r.text(), EMPTY_ENVELOPE);
+    assert.equal(await r.text(), RESPONSE_XML);
     assert.equal(rows(t)[0].body, odd);
   } finally {
     t.close();

@@ -168,6 +168,23 @@ ${body.trim()}
 </sh:StandardBusinessDocument>`;
 }
 
+// DRC_UUID_MODE (for testing why buyer-side S/4 systems do not get the TDD result):
+//   hash      default: the UBL keeps the cbc:UUID the payload was built with (a hash of the key fields)
+//   instance  cbc:UUID gets the same value as the SBDH InstanceIdentifier
+//   omit      no cbc:UUID in the document (as SAP S/4 sends it)
+// Returns { xml, mode, value }; value is the cbc:UUID sent (null when omitted).
+function applyUuidMode(ublXml, mode, instanceId) {
+  const xml = String(ublXml);
+  const tag = /<cbc:UUID>([^<]*)<\/cbc:UUID>/;
+  if (mode === 'instance') {
+    return tag.test(xml)
+      ? { xml: xml.replace(tag, `<cbc:UUID>${instanceId}</cbc:UUID>`), mode, value: instanceId }
+      : { xml, mode, value: null };
+  }
+  if (mode === 'omit') return { xml: xml.replace(/[ \t]*<cbc:UUID>[^<]*<\/cbc:UUID>\r?\n?/, ''), mode, value: null };
+  return { xml, mode: 'hash', value: tag.exec(xml)?.[1] ?? null };
+}
+
 const soapEnvelope = (inner) => `<?xml version="1.0" encoding="UTF-8"?>
 <soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header/><soapenv:Body>
 ${inner}
@@ -298,7 +315,8 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
       if (missing.length) notConfigured();
       if (soap) {
         const instanceId = crypto.randomUUID().replace(/-/g, '').toUpperCase();
-        const envelope = soapEnvelope(toSbdh(payload, { instanceId, createdAt: new Date(now()).toISOString().replace(/\.\d{3}Z$/, 'Z') }));
+        const uuid = applyUuidMode(payload, settings.uuidMode || 'hash', instanceId);
+        const envelope = soapEnvelope(toSbdh(uuid.xml, { instanceId, createdAt: new Date(now()).toISOString().replace(/\.\d{3}Z$/, 'Z') }));
         try {
           await logged('POST', settings.submitPath, { body: envelope, headers: { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: '""' } }, doc?.docNumber);
         } catch (e) {
@@ -306,7 +324,8 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
           throw e;
         }
         // Peppol Exchange answers "received" only; the outcome comes by push.
-        return { ticket: instanceId };
+        // uuid: the mode and the cbc:UUID value sent, stored with the document.
+        return { ticket: instanceId, uuid: { mode: uuid.mode, value: uuid.value } };
       }
       const asDocument = settings.sendAs === 'document';
       const body = asDocument ? JSON.stringify({ country, reference, document: doc }) : payload;
@@ -347,4 +366,4 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
   };
 }
 
-module.exports = { createDrcConnector, classify, pick, DrcError, DrcRejection, soapFault, toSbdh };
+module.exports = { createDrcConnector, classify, pick, DrcError, DrcRejection, soapFault, toSbdh, applyUuidMode };

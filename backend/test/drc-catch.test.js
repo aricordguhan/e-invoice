@@ -104,7 +104,7 @@ test('the existing push route is unchanged and is not caught', async () => {
     const xml = '<soapenv:Envelope><soapenv:Body><n0:DcpPushService xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style"><Action>SEND</Action><DocumentId>NONE</DocumentId><Content>PHg+PC94Pg==</Content></n0:DcpPushService></soapenv:Body></soapenv:Envelope>';
     const r = await fetch(`${t.base}/api/v1/drc/push`, { method: 'POST', headers: { 'Content-Type': 'text/xml', Authorization: BASIC }, body: xml });
     assert.equal(r.status, 200);
-    assert.match(await r.text(), /<soap:Envelope xmlns:soap="http:\/\/schemas.xmlsoap.org\/soap\/envelope\/"><soap:Body\/><\/soap:Envelope>/);
+    assert.match(await r.text(), /DcpPushServiceResponse xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"\/>/);
     assert.equal(stored(t).length, 0, 'the push route was caught by the catch-all');
     assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM drc_pushes').get().n, 1);
   } finally {

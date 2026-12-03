@@ -10,7 +10,7 @@ const { xmlToDocuments, XmlError } = require('./xml-import');
 const { validateDocument, hasErrors } = require('./validation');
 const { getPack } = require('./countries');
 const { withTransaction } = require('./db');
-const { parsePush, drcPushLabel, attachmentFileName } = require('./views');
+const { parsePush, drcPushLabel, attachmentFileName, readPush, parseMls, localText, kindLabel, incomingFields } = require('./views');
 
 const STATUSES = ['VALIDATION_FAILED', 'READY', 'QUEUED', 'SUBMITTED', 'ACCEPTED', 'REJECTED', 'ERROR', 'CANCELLED', 'DISCARDED'];
 const EDITABLE = ['VALIDATION_FAILED', 'READY', 'REJECTED', 'ERROR'];
@@ -19,10 +19,11 @@ const MAX_AUTO_RETRIES = 3;
 // Milestones from SAP DRC pushes, shown while a document waits for the FTA
 // verdict (SUBMITTED). They come from the audit trail and do not change the status.
 const MILESTONES = {
-  RECEIVED_BY_FTA: 'Received by FTA – awaiting verdict',
-  RECEIVED_BY_BUYER_ACCESS_POINT: 'Received by buyer access point',
-  DELIVERED_TO_BUYER: 'Delivered to buyer',
-  DELIVERY_FAILED: 'Delivery to buyer failed',
+  TDD_SENT_TO_FTA: 'Sent to FTA – awaiting verdict',
+  DELIVERED_TO_BUYER_AP: 'Delivered to buyer access point',
+  BUYER_AP_RECEIVED: 'Received by buyer access point',
+  BUYER_AP_CONFIRMED: 'Confirmed by buyer access point',
+  BUYER_AP_REJECTED: 'Rejected by buyer access point',
   DRC_PUSH_RECEIVED: 'SAP DRC update received',
 };
 const MILESTONE_SQL = Object.keys(MILESTONES).map((e) => `'${e}'`).join(',');
@@ -192,9 +193,20 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     if (!allowed.includes(row.status)) throw new ActionError(`Cannot ${action} a document in status ${row.status}`, 409);
   }
 
+  // Once the FTA has given its verdict (MLS AP or RE) the document is final here: it is not
+  // revalidated, edited, resubmitted or cancelled. A correction is a separate flow.
+  function requireNoFtaVerdict(row, action) {
+    const code = ftaVerdict(row.authority_response);
+    if (code) {
+      throw new ActionError(`Cannot ${action}: the FTA already gave its verdict (${code === 'AP' ? 'accepted' : 'rejected'}). `
+        + 'The document is final here; a correction must be issued separately.', 409);
+    }
+  }
+
   async function update(id, raw, actor, { event = 'EDITED', details = {} } = {}) {
     const row = await getRow(id);
     requireStatus(row, EDITABLE, 'edit');
+    requireNoFtaVerdict(row, 'edit');
     const doc = normalizeDocument(raw);
     const clash = await db.prepare('SELECT id FROM documents WHERE country = ? AND seller_tax_id = ? AND doc_type = ? AND doc_number = ? AND id <> ?')
       .get(doc.country, doc.seller.taxId, doc.docType, doc.docNumber, id);
@@ -213,6 +225,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   async function applyFixes(id, actor) {
     const row = await getRow(id);
     requireStatus(row, EDITABLE, 'apply fixes to');
+    requireNoFtaVerdict(row, 'apply fixes to');
     const fixes = JSON.parse(row.validation).filter((m) => m.fix).map((m) => m.fix);
     if (!fixes.length) throw new ActionError('This document has no suggested fixes', 409);
     const unsafe = fixes.filter((f) => !SAFE_FIX_FIELDS.has(f.field));
@@ -227,6 +240,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   async function revalidate(id, actor) {
     const row = await getRow(id);
     requireStatus(row, EDITABLE, 'revalidate');
+    requireNoFtaVerdict(row, 'revalidate');
     const doc = JSON.parse(row.data);
     const ev = evaluate(doc);
     await setStatus(row, ev.ok ? 'READY' : 'VALIDATION_FAILED', actor, 'REVALIDATED', { errors: ev.messages.filter((x) => x.severity === 'error').length },
@@ -237,6 +251,11 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   async function submit(id, actor) {
     const row = await getRow(id);
     requireStatus(row, ['READY', 'ERROR'], 'submit');
+    requireNoFtaVerdict(row, 'submit');
+    // The same number must not go out twice: another document with this number already has an FTA verdict.
+    const sameNumber = await db.prepare('SELECT id, authority_response FROM documents WHERE country = ? AND doc_number = ? AND id <> ?').all(row.country, row.doc_number, row.id);
+    const decided = sameNumber.find((d) => ftaVerdict(d.authority_response));
+    if (decided) throw new ActionError(`Document number ${row.doc_number} already has an FTA verdict on another document (${decided.id})`, 409);
     // Due now; the worker claims it (see submitOne), so manual and automatic submits share one path.
     await setStatus(row, 'QUEUED', actor, 'SUBMIT_REQUESTED', null, { attempts: 0, next_poll_at: null });
     return getRow(id);
@@ -252,6 +271,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   async function cancel(id, actor, reason) {
     const row = await getRow(id);
     requireStatus(row, ['ACCEPTED'], 'cancel');
+    requireNoFtaVerdict(row, 'cancel');
     if (!reason) throw new ActionError('A cancellation reason is required');
     const pack = getPack(row.country);
     if (!pack.cancelWindowHours) throw new ActionError(`${pack.name} (${pack.scheme}) does not allow cancellation; issue a credit note instead`, 409);
@@ -308,9 +328,10 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     const connector = authority.connectorFor(row.country);
     const attempts = row.attempts + 1;
     try {
-      const { ticket } = await connector.submit({ country: row.country, payload: row.payload, format: row.payload_format, reference, doc });
-      await setStatus(row, 'SUBMITTED', actor, 'SUBMITTED', { connector: authority.connectorName(row.country), ticket, attempt: attempts },
-        { submitted_at: now(), attempts, authority_response: JSON.stringify({ ticket }), next_poll_at: pollsFor(row.country) ? now() : null });
+      const { ticket, uuid } = await connector.submit({ country: row.country, payload: row.payload, format: row.payload_format, reference, doc });
+      // uuid (SOAP mode): the DRC_UUID_MODE used and the cbc:UUID sent, kept with the document.
+      await setStatus(row, 'SUBMITTED', actor, 'SUBMITTED', { connector: authority.connectorName(row.country), ticket, attempt: attempts, ...(uuid && { uuid }) },
+        { submitted_at: now(), attempts, authority_response: JSON.stringify({ ticket, ...(uuid && { uuid }) }), next_poll_at: pollsFor(row.country) ? now() : null });
     } catch (e) {
       if (e.rejected) {
         // DRC refused the document (e.g. Schematron rules). The same document
@@ -428,11 +449,17 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     const pack = getPack(row.country);
     const history = (await db.prepare('SELECT * FROM audit_log WHERE document_id = ? ORDER BY id').all(id))
       .map((h) => ({ ...h, details: h.details ? JSON.parse(h.details) : null }));
+    const authorityResponse = row.authority_response ? JSON.parse(row.authority_response) : null;
+    const verdict = ftaVerdict(row.authority_response);
     return {
       ...row,
       data: JSON.parse(row.data),
       validation: JSON.parse(row.validation),
-      authority_response: row.authority_response ? JSON.parse(row.authority_response) : null,
+      authority_response: authorityResponse,
+      // The FTA's verdict and its rule messages (null until an MLS from 000773 arrives).
+      fta: authorityResponse?.ftaMls ?? null,
+      // Set once the FTA has decided: the UI disables the actions that would move the document back.
+      ftaLock: verdict ? { verdict, reason: `The FTA already ${verdict === 'AP' ? 'accepted' : 'rejected'} this document; it is final here.` } : null,
       milestone: milestoneLabel(row.status, history),
       connector: authority.connectorName(row.country),
       scheme: pack?.scheme,
@@ -480,20 +507,35 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     };
   }
 
-  // Stores a message pushed by SAP DRC and links it to a document when the
-  // message mentions the document number or the ID it was sent with. Payloads
-  // are sometimes base64-encoded, so those parts are decoded for matching.
-  // Stores a push exactly as received: one INSERT, the only work done before
-  // the reply to SAP. Matching and status changes follow in processDrcPush.
-  // systemid, partnerid and length come from the request (null when absent).
-  async function storeDrcPush({ body, contentType, systemId = null, partnerId = null }) {
-    const length = Buffer.byteLength(body, 'utf8');
-    const info = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id, systemid, partnerid, length) VALUES (?,?,?,?,?,?,?)')
-      .run(now(), contentType, body, null, systemId, partnerId, length);
-    return Number(info.lastInsertRowid);
+  // ---- SAP DRC pushes ---------------------------------------------------------
+  // Each push is stored exactly as received (one INSERT: the only work done before the
+  // reply to SAP), then processed: matched to a document, and the document's status
+  // and history updated. Re-sent copies of a push are stored with duplicate_of set and
+  // change nothing else. Pushes still being processed are tracked; drcIdle() waits for them.
+
+  // sha256 over Action, DocumentType, DocumentId, DocumentName and the decoded content.
+  function pushDedupeKey(info) {
+    return crypto.createHash('sha256')
+      .update([info.action, info.documentType, info.documentId, info.documentName, info.content].map((v) => v ?? '').join('\u0001'))
+      .digest('hex');
   }
 
-  // Pushes still being processed. drcIdle() waits for them (tests and shutdown).
+  // Returns { id, duplicateOf, kind, action, documentType, documentId, documentName }.
+  // systemid, partnerid and length come from the request (null when absent).
+  async function storeDrcPush({ body, contentType, systemId = null, partnerId = null }) {
+    const info = readPush(body);
+    const dedupeKey = pushDedupeKey(info);
+    const first = await db.prepare('SELECT id FROM drc_pushes WHERE dedupe_key = ? ORDER BY id LIMIT 1').get(dedupeKey);
+    const duplicateOf = first ? Number(first.id) : null;
+    const length = Buffer.byteLength(body, 'utf8');
+    const res = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id, systemid, partnerid, length, dedupe_key, duplicate_of, kind, decoded_content, document_name, action) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(now(), contentType, body, null, systemId, partnerId, length, dedupeKey, duplicateOf, info.kind, info.content, info.documentName, info.action);
+    return {
+      id: Number(res.lastInsertRowid), duplicateOf, kind: info.kind, action: info.action,
+      documentType: info.documentType, documentId: info.documentId, documentName: info.documentName,
+    };
+  }
+
   const inFlight = new Set();
   function track(promise) {
     inFlight.add(promise);
@@ -505,107 +547,170 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     while (inFlight.size) await Promise.allSettled([...inFlight]);
   }
 
-  function processDrcPush(pushId, { body, contentType }) {
+  function processDrcPush(pushId, { body, contentType } = {}) {
     return track(processPush(pushId, { body, contentType }));
   }
 
   // Store and process in one call (the replay script and tests use this).
   async function recordDrcPush({ body, contentType, existingId = null }) {
-    const id = existingId ?? await storeDrcPush({ body, contentType });
+    const id = existingId ?? (await storeDrcPush({ body, contentType })).id;
     return processDrcPush(id, { body, contentType });
   }
 
-  async function processPush(pushId, { body, contentType }) {
-    // SAP DRC push (same format as its push to S/4HANA Cloud, "DcpPushService"):
-    // Action (e.g. PUSH_VAL_ERR), Document/DocumentId (our document number),
-    // Document/Content (base64 XML, e.g. a DeliveryReport with Schematron errors).
-    const tag = (name, src = body) => (new RegExp(`<(?:\\w+:)?${name}>([\\s\\S]*?)</(?:\\w+:)?${name}>`).exec(src) || [])[1];
-    const action = tag('Action') || null;
-    const docId = tag('DocumentId') || null;
-    let content = '';
-    const raw = tag('Content');
-    if (raw) { try { content = Buffer.from(raw.replace(/\s+/g, ''), 'base64').toString('utf8'); } catch { /* not base64 */ } }
-    const text = `${body}\n${content}`;
+  const parseJsonOr = (text, fallback = {}) => {
+    try { return JSON.parse(text || 'null') ?? fallback; } catch { return fallback; }
+  };
+  // The FTA's verdict on a document (AP or RE), or null. Set only by an MLS from sender 000773.
+  function ftaVerdict(authorityResponse) {
+    const code = parseJsonOr(authorityResponse).ftaMls?.responseCode;
+    return code === 'AP' || code === 'RE' ? code : null;
+  }
 
-    let doc = docId ? await db.prepare('SELECT * FROM documents WHERE doc_number = ? ORDER BY created_at DESC LIMIT 1').get(docId) : null;
-    if (!doc) {
-      const candidates = await db.prepare("SELECT * FROM documents WHERE status IN ('SUBMITTED','ACCEPTED','REJECTED','ERROR') ORDER BY updated_at DESC LIMIT 500").all();
-      doc = candidates.find((d) => {
-        let ticket = null;
-        try { ticket = JSON.parse(d.authority_response || '{}').ticket; } catch { /* ignore */ }
-        return (d.doc_number && text.includes(d.doc_number)) || (ticket && text.includes(ticket));
-      });
+  // Has this event already been written for the document? With documentName, only for that name.
+  async function hasEvent(documentId, event, documentName = null) {
+    const rows = await db.prepare('SELECT details FROM audit_log WHERE document_id = ? AND event = ?').all(documentId, event);
+    return rows.some((r) => documentName === null || parseJsonOr(r.details).documentName === documentName);
+  }
+
+  // Matches a push to one of our documents: DocumentId = docNumber first, then
+  // DocumentName = the ticket we got on submit (SOAP mode: the SBDH InstanceIdentifier).
+  async function matchDocument({ documentId, documentName }) {
+    if (documentId) {
+      const byNumber = await db.prepare('SELECT * FROM documents WHERE doc_number = ? ORDER BY created_at DESC LIMIT 1').get(documentId);
+      if (byNumber) return byNumber;
     }
+    if (documentName && /^[A-Za-z0-9-]+$/.test(documentName)) {
+      return (await db.prepare('SELECT * FROM documents WHERE authority_response LIKE ? ORDER BY updated_at DESC LIMIT 1')
+        .get(`%"ticket":"${documentName}"%`)) || null;
+    }
+    return null;
+  }
+
+  async function processPush(pushId, { body }) {
+    const dup = await db.prepare('SELECT duplicate_of FROM drc_pushes WHERE id = ?').get(pushId);
+    if (dup?.duplicate_of) return { id: pushId, documentId: null, result: 'duplicate' };
+    const info = readPush(body);
+    if (info.kind === 'UNKNOWN') {
+      console.warn(`[drc push] unknown Action/DocumentType (action=${info.action || '-'} documentType=${info.documentType || '-'}): stored, no change made`);
+    }
+    if (info.kind === 'INCOMING_INVOICE') return processIncoming(pushId, info);
+
+    const doc = await matchDocument(info);
     await db.prepare('UPDATE drc_pushes SET document_id = ? WHERE id = ?').run(doc ? doc.id : null, pushId);
-    if (!doc) return { id: pushId, documentId: null };
+    if (!doc) return { id: pushId, documentId: null, result: 'unmatched' };
+    const base = { pushId, action: info.action, documentName: info.documentName };
 
-    // Message Level Status (MLS). From the FTA (0242:000773) it is the tax authority's verdict
-    // on the Tax Data Document: AP = accepted, RE = rejected with reasons. Other MLS (e.g. SAP's
-    // MLS.EU10 "delivered towards C4") are kept in the history only.
-    const docType = tag('DocumentType') || '';
-    if (/MessageLevelResponse/i.test(docType) || /<(?:\w+:)?ApplicationResponse\b/.test(content)) {
-      const code = tag('cbc:ResponseCode', content) || (/<cbc:ResponseCode>([^<]*)</.exec(content) || [])[1];
-      const sender = (/<cac:SenderParty>[\s\S]*?<cbc:EndpointID[^>]*>([^<]*)</.exec(content) || [])[1] || '';
-      const fromFta = /^000773/.test(sender);
-      const reasons = [...content.matchAll(/<cbc:Description>([\s\S]*?)<\/cbc:Description>/g)].map((m) => m[1].trim());
-      const ref = (/<cac:DocumentReference>[\s\S]*?<cbc:ID>([^<]*)</.exec(content) || [])[1];
-      const mls = { pushId, action, from: sender, responseCode: code, reasons, reference: ref };
-      const response = JSON.stringify({ ...(() => { try { return JSON.parse(doc.authority_response || '{}'); } catch { return {}; } })(), [fromFta ? 'ftaMls' : 'mls']: { ...mls, receivedAt: now() } });
-      if (fromFta && code === 'RE') {
-        const messages = reasons.filter((r) => !/^Validation failed/i.test(r)).map((r) => ({ severity: 'error', code: (/\[([^\]]+)\]/.exec(r) || [])[1] || 'FTA_RE', message: `FTA: ${r}` }));
-        await setStatus(doc, 'REJECTED', 'fta', 'REJECTED', { ...mls, messages: messages.length ? messages : [{ severity: 'error', code: 'FTA_RE', message: 'FTA rejected the Tax Data Document' }] },
-          { authority_response: response, next_poll_at: null });
-      } else if (fromFta && code === 'AP') {
-        await setStatus(doc, 'ACCEPTED', 'fta', 'ACCEPTED', mls, { authority_ref: ref || doc.authority_ref, authority_response: response, accepted_at: now(), next_poll_at: null });
+    if (info.kind === 'DELIVERY_RECEIPT') {
+      if (!(await hasEvent(doc.id, 'DELIVERED_TO_BUYER_AP'))) await audit(doc.id, 'sap-drc', 'DELIVERED_TO_BUYER_AP', doc.status, doc.status, { ...base, from: 'C3' });
+    } else if (info.kind === 'TDD_RECEIPT') {
+      if (!(await hasEvent(doc.id, 'TDD_SENT_TO_FTA', info.documentName))) await audit(doc.id, 'sap-drc', 'TDD_SENT_TO_FTA', doc.status, doc.status, { ...base, from: 'C5' });
+    } else if (info.kind === 'BUYER_MLS') {
+      // The buyer's access point: it never changes the status, and never overrides the FTA.
+      const mls = parseMls(info.content);
+      const event = { AB: 'BUYER_AP_RECEIVED', AP: 'BUYER_AP_CONFIRMED', RE: 'BUYER_AP_REJECTED' }[mls.responseCode] || 'BUYER_AP_MLS';
+      const buyerMls = { ...mls, pushId, receivedAt: now() };
+      await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify({ ...parseJsonOr(doc.authority_response), buyerMls }), now(), doc.id);
+      await audit(doc.id, 'sap-drc', event, doc.status, doc.status, { ...base, from: mls.sender, responseCode: mls.responseCode, reasons: mls.rules.map((r) => r.text) });
+    } else if (info.kind === 'FTA_MLS') {
+      await processFtaVerdict(doc, info, base);
+    } else if (info.kind === 'ERROR') {
+      // Errors from DRC. After the FTA verdict the verdict stands: the error is only recorded.
+      if (ftaVerdict(doc.authority_response)) {
+        await audit(doc.id, 'sap-drc', 'DRC_ERROR_AFTER_FTA', doc.status, doc.status, { ...base, content: info.content.replace(/\s+/g, ' ').slice(0, 600) });
       } else {
-        // SAP's MLS (MLS.EU10) reports the delivery to the buyer (C4): AP = delivered, RE = not delivered.
-        const delivery = code === 'AP' ? 'DELIVERED_TO_BUYER' : code === 'RE' ? 'DELIVERY_FAILED' : 'MLS_RECEIVED';
-        await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?').run(response, now(), doc.id);
-        await audit(doc.id, 'sap-drc', delivery, doc.status, doc.status, mls);
+        const errorTexts = [...info.content.matchAll(/<message>([\s\S]*?)<\/message>/g)].map((m) => m[1].trim());
+        const errorCode = localText('ErrorCode', info.content);
+        const messages = (errorTexts.length ? errorTexts : [localText('ErrorText', info.content) || `SAP DRC reported ${info.action || 'an error'}`])
+          .map((m) => ({ severity: 'error', code: (/\[([^\]]+)\]/.exec(m) || [])[1] || errorCode || info.action || 'DRC', message: m }));
+        await setStatus(doc, 'REJECTED', 'sap-drc', 'REJECTED', { ...base, messages }, { next_poll_at: null, authority_response: JSON.stringify({ ...parseJsonOr(doc.authority_response), drcError: { pushId, action: info.action, receivedAt: now() } }) });
       }
-      return { id: pushId, documentId: doc.id };
-    }
-
-    // Validation / processing errors from DRC: rule messages become the document's messages.
-    const errorTexts = [...content.matchAll(/<message>([\s\S]*?)<\/message>/g)].map((m) => m[1].trim());
-    const errorCode = tag('ErrorCode', content);
-    const isError = /ERR/i.test(action || '') || /<Error>/.test(content);
-    const response = JSON.stringify({ ...(() => { try { return JSON.parse(doc.authority_response || '{}'); } catch { return {}; } })(), drcPush: { pushId, action, receivedAt: now(), content: content.slice(0, 20000) } });
-    if (isError) {
-      const messages = (errorTexts.length ? errorTexts : [tag('ErrorText', content) || `SAP DRC reported ${action || 'an error'}`])
-        .map((m) => ({ severity: 'error', code: (/\[([^\]]+)\]/.exec(m) || [])[1] || errorCode || action || 'DRC', message: m }));
-      await setStatus(doc, 'REJECTED', 'sap-drc', 'REJECTED', { pushId, action, messages }, { authority_response: response, next_poll_at: null });
     } else {
-      await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?').run(response, now(), doc.id);
-      // An AS4 receipt in a DeliveryReport: <From>C3</From> = the buyer's access point, C5 = the FTA.
-      const receipt = /<(?:\w+:)?Receipt[\s>]/.test(content);
-      const from = (/<From>([^<]*)<\/From>/.exec(content) || [])[1];
-      const event = receipt && from === 'C3' ? 'RECEIVED_BY_BUYER_ACCESS_POINT' : receipt && from === 'C5' ? 'RECEIVED_BY_FTA' : 'DRC_PUSH_RECEIVED';
-      await audit(doc.id, 'sap-drc', event, doc.status, doc.status, { pushId, action, from: from || null, contentType, snippet: content.replace(/\s+/g, ' ').slice(0, 600) });
+      await audit(doc.id, 'sap-drc', 'DRC_PUSH_RECEIVED', doc.status, doc.status, { ...base, documentType: info.documentType, contentType: null });
     }
-    return { id: pushId, documentId: doc.id };
+    return { id: pushId, documentId: doc.id, result: 'matched' };
+  }
+
+  // The FTA's Message Level Response on the Tax Data Document. AP = accepted (authority
+  // reference = the MLS ID); RE = rejected, with one message per rule (e.g. ibr-tdd-58).
+  async function processFtaVerdict(doc, info, base) {
+    const mls = parseMls(info.content);
+    const mlsId = localText('ID', info.content);
+    const fta = { pushId: base.pushId, action: info.action, from: mls.sender, responseCode: mls.responseCode, rules: mls.rules, reference: mls.reference, mlsId, receivedAt: now() };
+    const patch = { ftaMls: fta };
+    if (mls.responseCode === 'RE') {
+      const rules = mls.rules.length ? mls.rules : (mls.descriptions.length ? mls.descriptions.map((d) => ({ code: null, text: d })) : []);
+      const messages = rules.map((r) => ({ severity: 'error', code: r.code || (/\[([^\]]+)\]/.exec(r.text || '') || [])[1] || 'FTA_RE', message: `FTA: ${r.text || r.code}` }));
+      fta.messages = messages.length ? messages : [{ severity: 'error', code: 'FTA_RE', message: 'FTA rejected the Tax Data Document' }];
+      await setStatus(doc, 'REJECTED', 'fta', 'REJECTED', { ...base, responseCode: 'RE', messages: fta.messages },
+        { authority_response: JSON.stringify({ ...parseJsonOr(doc.authority_response), ...patch }), next_poll_at: null });
+    } else if (mls.responseCode === 'AP') {
+      await setStatus(doc, 'ACCEPTED', 'fta', 'ACCEPTED', { ...base, responseCode: 'AP', reference: mlsId },
+        { authority_ref: mlsId || mls.reference || doc.authority_ref, authority_response: JSON.stringify({ ...parseJsonOr(doc.authority_response), ...patch }), accepted_at: now(), next_poll_at: null });
+    } else {
+      await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify({ ...parseJsonOr(doc.authority_response), ...patch }), now(), doc.id);
+      await audit(doc.id, 'fta', 'FTA_MLS_RECEIVED', doc.status, doc.status, { ...base, responseCode: mls.responseCode || null });
+    }
+  }
+
+  // An incoming invoice (CREATE / Invoice): stored as an incoming document, not a submission.
+  async function processIncoming(pushId, info) {
+    const f = incomingFields(info.content);
+    const linked = f.docNumber ? await db.prepare('SELECT id, status FROM documents WHERE doc_number = ? ORDER BY created_at DESC LIMIT 1').get(f.docNumber) : null;
+    await db.prepare('UPDATE drc_pushes SET document_id = ? WHERE id = ?').run(linked ? linked.id : null, pushId);
+    const existing = await db.prepare('SELECT id FROM incoming_documents WHERE push_id = ?').get(pushId);
+    const incomingId = existing?.id || crypto.randomUUID();
+    if (!existing) {
+      await db.prepare(`INSERT INTO incoming_documents (id, push_id, direction, status, received_at, doc_number, issue_date, currency,
+          seller_tax_id, seller_name, buyer_tax_id, buyer_name, net_amount, tax_amount, gross_amount, linked_document_id)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(incomingId, pushId, 'IN', 'RECEIVED', now(), f.docNumber, f.issueDate, f.currency,
+          f.seller.taxId, f.seller.name, f.buyer.taxId, f.buyer.name, f.net, f.tax, f.gross, linked ? linked.id : null);
+    }
+    // The outgoing document with the same number keeps its status; the link is recorded only.
+    if (linked) await audit(linked.id, 'sap-drc', 'INCOMING_INVOICE_RECEIVED', linked.status, linked.status, { pushId, incomingId, docNumber: f.docNumber });
+    return { id: pushId, documentId: linked ? linked.id : null, result: 'incoming', incomingId };
+  }
+
+  // Incoming documents, newest first (the cockpit's "Incoming" list).
+  async function listIncoming() {
+    return db.prepare('SELECT * FROM incoming_documents ORDER BY received_at DESC LIMIT 100').all();
+  }
+
+  // Pushes that did not match one of our documents (and are not duplicates or incoming invoices).
+  async function unmatchedPushes() {
+    const rows = await db.prepare("SELECT id, received_at, action, kind, document_name, systemid, body FROM drc_pushes WHERE document_id IS NULL AND duplicate_of IS NULL AND (kind IS NULL OR kind <> 'INCOMING_INVOICE') ORDER BY id DESC LIMIT 100").all();
+    return rows.map((r) => {
+      const info = readPush(r.body);
+      return { id: r.id, receivedAt: r.received_at, action: r.action || info.action, documentType: info.documentType, documentId: info.documentId, documentName: r.document_name || info.documentName, kind: r.kind || info.kind, kindLabel: kindLabel(r.kind || info.kind), systemid: r.systemid };
+    });
   }
 
   // The XML of one push, decoded (the business document inside DRC's envelope).
   async function drcPushContent(id) {
-    const row = await db.prepare('SELECT body FROM drc_pushes WHERE id = ?').get(id);
+    const row = await db.prepare('SELECT body, decoded_content FROM drc_pushes WHERE id = ?').get(id);
     if (!row) throw new ActionError('Push not found', 404);
-    const raw = (/<(?:\w+:)?Content>([\s\S]*?)<\/(?:\w+:)?Content>/.exec(row.body) || [])[1];
-    if (!raw) return row.body;
-    try { return Buffer.from(raw.replace(/\s+/g, ''), 'base64').toString('utf8'); } catch { return row.body; }
+    if (row.decoded_content) return row.decoded_content;
+    return readPush(row.body).content || row.body;
   }
 
   async function listDrcPushes() {
-    return db.prepare('SELECT p.id, p.received_at, p.content_type, p.document_id, d.doc_number, p.body FROM drc_pushes p LEFT JOIN documents d ON d.id = p.document_id ORDER BY p.id DESC LIMIT 50').all();
+    return db.prepare('SELECT p.id, p.received_at, p.content_type, p.document_id, p.kind, p.action, p.duplicate_of, p.systemid, d.doc_number, p.body FROM drc_pushes p LEFT JOIN documents d ON d.id = p.document_id ORDER BY p.id DESC LIMIT 50').all();
   }
 
-  // Everything SAP DRC pushed for one document, oldest first, with a readable label.
+  // Everything SAP DRC pushed for one document, oldest first, with its kind and sender.
+  // Re-sent copies are not listed (they have duplicate_of set).
   async function attachmentsFor(documentId) {
-    const rows = await db.prepare('SELECT id, received_at, body FROM drc_pushes WHERE document_id = ? ORDER BY id').all(documentId);
+    const rows = await db.prepare('SELECT id, received_at, body, kind, action, duplicate_of FROM drc_pushes WHERE document_id = ? AND duplicate_of IS NULL ORDER BY id').all(documentId);
     return rows.map((r) => {
-      const info = parsePush(r.body);
-      const { label, short } = drcPushLabel(info);
-      return { id: r.id, receivedAt: r.received_at, action: info.action, documentType: info.documentType, label, short };
+      const info = readPush(r.body);
+      const kind = r.kind || info.kind;
+      return {
+        id: r.id, receivedAt: r.received_at, kind, label: kindLabel(kind), short: drcPushLabel(parsePush(r.body)).short,
+        action: r.action || info.action, documentType: info.documentType,
+        sender: info.sender || null, size: info.bytes,
+      };
     });
   }
 
@@ -615,6 +720,13 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     if (!row) throw new ActionError('Push not found', 404);
     const { label, short } = drcPushLabel(parsePush(row.body));
     return { xml: await drcPushContent(id), label, fileName: attachmentFileName(row.doc_number || `push-${id}`, short) };
+  }
+
+  // The XML of one incoming document (the received invoice), for its HTML view.
+  async function incomingXml(incomingId) {
+    const row = await db.prepare('SELECT p.decoded_content, p.body FROM incoming_documents i JOIN drc_pushes p ON p.id = i.push_id WHERE i.id = ?').get(incomingId);
+    if (!row) throw new ActionError('Incoming document not found', 404);
+    return row.decoded_content || readPush(row.body).content;
   }
 
   async function docNumberOf(documentId) {
@@ -643,6 +755,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     ingest, ingestCsv, ingestXml, update, applyFixes, revalidate, submit, discard, cancel, refresh,
     list, get, dashboard, auditLog, tick, kick, submitOne, pollOne, startWorker, audit,
     storeDrcPush, processDrcPush, recordDrcPush, drcIdle, listDrcPushes, drcPushContent, drcPushFile, attachmentsFor, docNumberOf,
+    unmatchedPushes, listIncoming, incomingXml,
   };
 }
 

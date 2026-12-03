@@ -88,7 +88,7 @@ test('a correct request is logged with auth=Basic, the username, result=200 and 
     let r;
     const logs = await capture(async () => { r = await pushIn(t, { headers: { Authorization: GOOD } }); });
     assert.equal(r.status, 200);
-    assert.match(await r.text(), /<soap:Envelope xmlns:soap="http:\/\/schemas.xmlsoap.org\/soap\/envelope\/"><soap:Body\/><\/soap:Envelope>/);
+    assert.match(await r.text(), /DcpPushServiceResponse xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"\/>/);
     assert.ok(logs.includes(`auth=Basic user=${PUSH_USER} result=200`), logs);
     assert.ok(!logs.includes('reason:'), 'a reason was logged for a success');
     assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM drc_pushes').get().n, 1);
@@ -97,8 +97,8 @@ test('a correct request is logged with auth=Basic, the username, result=200 and 
   }
 });
 
-test('all headers are logged, with authorization, cookie and x-csrf-token redacted', async () => {
-  const t = await startTestServer(PUSH_ENV);
+test('all headers are logged (DRC_PUSH_DEBUG=1), with authorization, cookie and x-csrf-token redacted', async () => {
+  const t = await startTestServer({ ...PUSH_ENV, DRC_PUSH_DEBUG: '1' });
   try {
     const logs = await capture(async () => {
       await pushIn(t, {
@@ -185,7 +185,7 @@ test('logPushIn writes the request line, the reason and the redacted headers', (
     get: (n) => ({ 'content-type': 'text/xml', 'content-length': '12', 'user-agent': 'UA' })[n.toLowerCase()],
     headers: { authorization: GOOD, cookie: 'a=SESSIONSECRET-123', host: 'example.test' },
   };
-  logPushIn((l) => lines.push(l), req, { info: authInfo(GOOD), result: 401, reason: 'wrong password' });
+  logPushIn((l) => lines.push(l), req, { info: authInfo(GOOD), result: 401, reason: 'wrong password', debug: true });
   const all = lines.join('\n');
   assert.match(all, /POST \/api\/v1\/drc\/push\?token=<redacted>&lang=en ct=text\/xml len=12 ua=UA auth=Basic user=drc-test-user result=401/);
   assert.ok(all.includes('reason: wrong password'));

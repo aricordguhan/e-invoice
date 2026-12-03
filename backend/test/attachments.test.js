@@ -57,7 +57,7 @@ test('attachments: every push for the document, labelled, oldest first, with vie
     assert.equal(r.status, 200);
     const body = await r.json();
     assert.equal(body.document, 'ATT-1');
-    assert.deepEqual(body.items.map((i) => i.label), ['Receipt from FTA (C5)', 'FTA response – RE']);
+    assert.deepEqual(body.items.map((i) => i.label), ['TDD receipt', 'FTA MLS']);
     assert.equal(body.items[0].short, 'RECEIPT-C5');
     assert.match(body.items[1].view, /^\/api\/drc\/pushes\/\d+\/view$/);
     assert.match(body.items[1].download, /^\/api\/drc\/pushes\/\d+\/download$/);

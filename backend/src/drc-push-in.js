@@ -59,17 +59,27 @@ function redactPushPath(url) {
   return String(url).replace(/^(\/api\/v1\/drc\/push)\/[^?]*/, '$1/<redacted>');
 }
 
-// The "[drc push-in]" lines for one request: the request line, the reason for a
-// 401 (or 503), then every header with secrets redacted.
-function logPushIn(log, req, { info, result, reason = null }) {
+// The "[drc push-in]" lines for one request: the request line and the reason for a
+// 401 (or 503). Headers are logged only with DRC_PUSH_DEBUG=1, with secrets redacted.
+function logPushIn(log, req, { info, result, reason = null, debug = false }) {
   const at = new Date().toISOString();
   log(`[drc push-in] ${at} ${req.method} ${oneLine(redactPushPath(safeUrl(req.originalUrl)))} ct=${oneLine(req.get('content-type'))} `
     + `len=${oneLine(req.get('content-length'))} ua=${oneLine(req.get('user-agent'))} `
     + `auth=${info.scheme} user=${oneLine(info.user)} result=${result}`);
   if (reason) log(`[drc push-in]   reason: ${reason}`);
+  if (!debug) return;
   for (const [name, value] of Object.entries(redactHeaders(req.headers))) {
-    log(`[drc push-in]   ${name}: ${oneLine(Array.isArray(value) ? value.join(', ') : value)}`);
+    // Anything named like a secret is hidden even when it is not in the fixed redaction list.
+    const shown = /token|secret|password|cookie|authorization|key/i.test(name) ? '<redacted>' : value;
+    log(`[drc push-in]   ${name}: ${oneLine(Array.isArray(shown) ? shown.join(', ') : shown)}`);
   }
 }
 
-module.exports = { authInfo, checkPushAuth, checkPushToken, redactPushPath, logPushIn, oneLine };
+// The one summary line per push, after it is handled. Never contains the token or credentials.
+//   [drc push] time=… systemid=… action=… documentType=… documentId=… kind=… result=… reply=… duplicate=yes|no
+function pushSummary({ time = new Date().toISOString(), systemId, action, documentType, documentId, kind, result, reply, duplicate = false }) {
+  return `[drc push] time=${oneLine(time)} systemid=${oneLine(systemId)} action=${oneLine(action)} documentType=${oneLine(documentType)} `
+    + `documentId=${oneLine(documentId)} kind=${oneLine(kind)} result=${oneLine(result)} reply=${oneLine(reply)} duplicate=${duplicate ? 'yes' : 'no'}`;
+}
+
+module.exports = { authInfo, checkPushAuth, checkPushToken, redactPushPath, logPushIn, oneLine, pushSummary };

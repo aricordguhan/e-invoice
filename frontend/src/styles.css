@@ -146,3 +146,9 @@ pre.code { background: var(--surface-2); border: 1px solid var(--border); border
 .check-ok { border-color: var(--ok); color: var(--ok); }
 .check-error { border-color: var(--danger); color: var(--danger); }
 .check-error li { color: var(--text); }
+
+/* Modal frame: a pushed XML shown in place (attachments and the unmatched list). */
+.modal-wrap { position: fixed; inset: 0; background: var(--overlay); z-index: 40; display: flex; align-items: center; justify-content: center; padding: 24px; }
+.modal { background: var(--surface); width: min(960px, 100%); height: min(80vh, 800px); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; }
+.modal-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+.modal iframe { flex: 1; width: 100%; border: 0; background: var(--surface); }

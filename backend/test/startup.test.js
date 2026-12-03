@@ -44,9 +44,10 @@ test('COOKIE_SECURE=1 makes Express trust the reverse proxy; otherwise it does n
   assert.equal(plain.get('trust proxy'), false);
 });
 
-test('DRC_PUSH_REPLY accepts envelope (the default), soap, soap-full and empty', () => {
-  assert.equal(testConfig({}).drc.pushReply, 'envelope');
+test('DRC_PUSH_REPLY accepts response (the default), soap, soap-full, envelope and empty', () => {
+  assert.equal(testConfig({}).drc.pushReply, 'response');
   assert.equal(testConfig({ DRC_PUSH_REPLY: 'soap' }).drc.pushReply, 'soap');
   assert.equal(testConfig({ DRC_PUSH_REPLY: 'SOAP-FULL' }).drc.pushReply, 'soap-full');
+  assert.equal(testConfig({ DRC_PUSH_REPLY: 'envelope' }).drc.pushReply, 'envelope');
   assert.throws(() => testConfig({ DRC_PUSH_REPLY: 'json' }), /DRC_PUSH_REPLY must be/);
 });
