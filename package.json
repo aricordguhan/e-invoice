@@ -19,6 +19,7 @@
     "drc": "npm run drc -w backend",
     "db:check": "npm run db:check -w backend",
     "drc:replay": "npm run drc:replay -w backend",
-    "template:make": "npm run template:make -w backend"
+    "template:make": "npm run template:make -w backend",
+    "reparse-pushes": "npm run reparse-pushes -w backend --"
   }
 }

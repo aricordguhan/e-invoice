@@ -429,19 +429,33 @@ function attachmentsHtml(a) {
       : '<p class="muted">SAP DRC has not pushed anything for this document yet.</p>'}`;
 }
 
-// The FTA's verdict and its rule messages, on the Overview and Validation tabs.
+// The FTA's verdict: the MLS summary, then one line per rule (code, text, and the XPath in grey).
+// Shown on the Overview and on the Validation tab (where the rules are also in the validation list).
+const ruleText = (m) => String(m.message || '').replace(/^(FTA|Buyer AP): /, '');
 function ftaNotice(d) {
   const fta = d.fta;
   if (!fta) return '';
+  const rules = (fta.messages || []).map((m) => `<li><span class="mono">${esc(m.code)}</span>: ${esc(ruleText(m))}
+      ${m.path ? `<div class="mono" style="font-size:12px;color:var(--muted)">${esc(m.path)}</div>` : ''}</li>`).join('');
   if (fta.responseCode === 'AP') {
-    return `<div class="card"><strong>Accepted by the FTA</strong> · MLS <span class="mono">${esc(fta.mlsId || '')}</span>
-      <div class="muted">${esc(dt(fta.receivedAt) || '')} · the document is final</div></div>`;
+    return `<div class="card"><strong>Accepted by the FTA (MLS AP)</strong>
+      <div class="muted">${esc(fta.summary || '')} · MLS <span class="mono">${esc(fta.mlsId || '')}</span> · ${esc(dt(fta.receivedAt) || '')}</div></div>`;
   }
   if (fta.responseCode !== 'RE') return '';
-  return `<div class="card"><h3 class="sev-error">Rejected by the FTA</h3>
-    <p class="muted">${esc(dt(fta.receivedAt) || '')} · one message per rule. The document is final here; a correction must be issued separately.</p>
-    <div class="table-wrap"><table><thead><tr><th>Rule</th><th>Message</th></tr></thead>
-    <tbody>${(fta.messages || []).map((m) => `<tr><td class="mono">${esc(m.code)}</td><td class="wrap">${esc(m.message)}</td></tr>`).join('')}</tbody></table></div></div>`;
+  return `<div class="card" style="border-color:var(--danger)">
+    <h3 class="sev-error">Rejected by the FTA (MLS RE)</h3>
+    ${fta.summary ? `<p><strong>${esc(fta.summary)}</strong></p>` : ''}
+    ${rules ? `<ul>${rules}</ul>` : ''}
+    <p class="muted">${esc(dt(fta.receivedAt) || '')} · the document is final here; a correction must be issued separately.</p></div>`;
+}
+
+// A history entry's details: the summary and the messages as readable lines; the JSON stays one click away.
+function historyDetails(details) {
+  if (!details) return '';
+  const lines = [];
+  if (details.summary) lines.push(`<div><strong>${esc(details.summary)}</strong></div>`);
+  for (const m of details.messages || []) lines.push(`<div>${esc(m.code)}: ${esc(ruleText(m))}</div>`);
+  return `${lines.join('')}<details><summary class="muted">JSON</summary><pre class="code">${esc(JSON.stringify(details, null, 2))}</pre></details>`;
 }
 
 function renderDrawer() {
@@ -449,7 +463,7 @@ function renderDrawer() {
   const doc = d.data;
   const a = new Set(d.allowedActions);
   const op = can('operator');
-  const errs = d.validation.filter((m) => m.severity === 'error').length;
+  const errs = d.validation.filter((m) => m.severity === 'error' && m.source !== 'FTA').length;
   const tabs = [['overview', 'Overview'], ['validation', `Validation (${d.validation.length})`], ['payload', 'Payload'], ['authority', 'Authority response'], ['attachments', 'Attachments'], ['history', `History (${d.history.length})`]];
   // After the FTA's verdict the actions that would move the document back are disabled, with the reason.
   const lock = d.ftaLock;
@@ -549,7 +563,7 @@ const TABS = {
       <td class="num">${money(l.netAmount)}</td><td class="num">${money(l.declaredTaxAmount ?? l.taxAmount)}${l.declaredTaxAmount != null && Math.abs(l.declaredTaxAmount - l.taxAmount) > 0.01 ? ` <span class="sev-error" title="Calculated: ${money(l.taxAmount)}">≠</span>` : ''}</td></tr>`).join('')}
     </tbody></table></div>`,
 
-  validation: (d) => ftaNotice(d) + (d.validation.length
+  validation: (d) => ftaNotice(d) + (d.validation.filter((m) => m.source !== 'FTA').length
     ? `${d.validation.some((m) => m.fix) ? `<p class="muted">Suggested fixes only touch identifiers, date format and TRN spacing — never amounts, quantities, party or VAT data.
         ${can('operator') && d.allowedActions.includes('apply-fixes') && !d.ftaLock ? '<button class="btn sm primary" data-act="apply-fixes">Apply suggested fixes</button>' : ''}</p>` : ''}
       <div class="table-wrap"><table><thead><tr><th>Severity</th><th>Rule</th><th>Field</th><th>Message</th><th>Suggested fix</th></tr></thead><tbody>
@@ -572,7 +586,7 @@ const TABS = {
       <strong>${esc(h.event.replace(/_/g, ' ').toLowerCase())}</strong>
       ${h.from_status || h.to_status ? ` ${h.from_status ? pill(h.from_status) : ''} → ${h.to_status ? pill(h.to_status) : ''}` : ''}
       <div class="muted">${dt(h.at)} · ${esc(h.actor)}</div>
-      ${h.details ? `<div class="mono muted">${esc(JSON.stringify(h.details))}</div>` : ''}</li>`).join('')}</ul>`,
+      ${historyDetails(h.details)}</li>`).join('')}</ul>`,
 
   edit: (d, doc) => {
     const editable = { ...doc };

@@ -333,6 +333,12 @@ InstanceIdentifier is also the `cbc:UUID`) or `omit` (no `cbc:UUID`, as SAP S/4
 sends it). The value used is stored with the document. It is for finding out why
 buyer-side S/4 systems do not get the TDD result.
 
+The rejection messages of the FTA and the buyer access point are read from the MLS
+LineResponse texts (the rule codes such as `ibr-tdd-58` are the leading `[...]` token). After a parser
+fix, `npm run reparse-pushes -- --doc <docNumber>` (or `--all`) re-reads the stored MLS pushes and
+updates the messages of the existing history entries in place. It adds no events and changes no
+status. It briefly lifts the append-only guard on `audit_log` to do that, and restores it.
+
 At start-up the app warns if `DATABASE_PATH` is inside the app folder (Hostinger
 overwrites that folder on each deployment) or if neither the Basic-auth pair nor
 `DRC_PUSH_TOKEN` is set.

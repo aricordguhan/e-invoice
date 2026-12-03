@@ -9,8 +9,8 @@ const { normalizeDocument, csvToDocuments } = require('./model');
 const { xmlToDocuments, XmlError } = require('./xml-import');
 const { validateDocument, hasErrors } = require('./validation');
 const { getPack } = require('./countries');
-const { withTransaction } = require('./db');
-const { parsePush, drcPushLabel, attachmentFileName, readPush, parseMls, localText, kindLabel, incomingFields } = require('./views');
+const { withTransaction, AUDIT_UPDATE_TRIGGER } = require('./db');
+const { parsePush, drcPushLabel, attachmentFileName, readPush, parseMls, mlsMessages, localText, kindLabel, incomingFields } = require('./views');
 
 const STATUSES = ['VALIDATION_FAILED', 'READY', 'QUEUED', 'SUBMITTED', 'ACCEPTED', 'REJECTED', 'ERROR', 'CANCELLED', 'DISCARDED'];
 const EDITABLE = ['VALIDATION_FAILED', 'READY', 'REJECTED', 'ERROR'];
@@ -46,6 +46,22 @@ function setPath(obj, dotted, value) {
 
 class ActionError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
+}
+
+// Runs fn with the audit_log update guard lifted, then puts the guard back, even if fn throws.
+// Only the reparse repair needs this; the trigger is absent on a database where it could not be created.
+async function withAuditUpdateAllowed(db, fn) {
+  const mysql = db.client === 'mysql';
+  const present = mysql
+    ? await db.prepare("SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'audit_no_update'").get()
+    : await db.prepare("SELECT name AS n FROM sqlite_master WHERE type = 'trigger' AND name = 'audit_no_update'").get();
+  if (!present) return fn();
+  await db.exec('DROP TRIGGER audit_no_update');
+  try {
+    return await fn();
+  } finally {
+    await db.exec(AUDIT_UPDATE_TRIGGER[mysql ? 'mysql' : 'sqlite']);
+  }
 }
 
 const now = () => new Date().toISOString();
@@ -608,10 +624,10 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
       // The buyer's access point: it never changes the status, and never overrides the FTA.
       const mls = parseMls(info.content);
       const event = { AB: 'BUYER_AP_RECEIVED', AP: 'BUYER_AP_CONFIRMED', RE: 'BUYER_AP_REJECTED' }[mls.responseCode] || 'BUYER_AP_MLS';
-      const buyerMls = { ...mls, pushId, receivedAt: now() };
+      const details = mlsDetails(info, base, mls, 'Buyer AP: ');
       await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify({ ...parseJsonOr(doc.authority_response), buyerMls }), now(), doc.id);
-      await audit(doc.id, 'sap-drc', event, doc.status, doc.status, { ...base, from: mls.sender, responseCode: mls.responseCode, reasons: mls.rules.map((r) => r.text) });
+        .run(JSON.stringify({ ...parseJsonOr(doc.authority_response), buyerMls: { ...details, receivedAt: now() } }), now(), doc.id);
+      await audit(doc.id, 'sap-drc', event, doc.status, doc.status, details);
     } else if (info.kind === 'FTA_MLS') {
       await processFtaVerdict(doc, info, base);
     } else if (info.kind === 'ERROR') {
@@ -631,27 +647,96 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     return { id: pushId, documentId: doc.id, result: 'matched' };
   }
 
+  // The details written with a history event for an MLS (FTA or buyer access point):
+  // the summary, the reasons (summary first, then each rule text), the reference and the messages.
+  function mlsDetails(info, base, mls, prefix) {
+    return {
+      ...base,
+      action: info.action,
+      from: mls.sender,
+      responseCode: mls.responseCode,
+      summary: mls.summary,
+      reasons: [mls.summary, ...mls.rules.map((r) => r.text)].filter(Boolean),
+      reference: mls.reference,
+      messages: mlsMessages(mls, { prefix }),
+    };
+  }
+
+  // The validation list keeps the document's own messages and replaces the FTA's (source "FTA"),
+  // with no duplicate code and text.
+  function mergeFtaValidation(existingJson, messages) {
+    const kept = parseJsonOr(existingJson, []).filter((m) => m.source !== 'FTA');
+    const seen = new Set();
+    const fta = [];
+    for (const m of messages) {
+      const key = `${m.code}|${m.message}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fta.push({ ...m, source: 'FTA' });
+    }
+    return JSON.stringify([...kept, ...fta]);
+  }
+
   // The FTA's Message Level Response on the Tax Data Document. AP = accepted (authority
-  // reference = the MLS ID); RE = rejected, with one message per rule (e.g. ibr-tdd-58).
+  // reference = the MLS ID); RE = rejected, with one message per rule (see mlsMessages).
   async function processFtaVerdict(doc, info, base) {
     const mls = parseMls(info.content);
-    const mlsId = localText('ID', info.content);
-    const fta = { pushId: base.pushId, action: info.action, from: mls.sender, responseCode: mls.responseCode, rules: mls.rules, reference: mls.reference, mlsId, receivedAt: now() };
-    const patch = { ftaMls: fta };
+    const details = mlsDetails(info, base, mls, 'FTA: ');
+    const fta = { ...details, mlsId: localText('ID', info.content), rules: mls.rules, receivedAt: now() };
+    const authority = JSON.stringify({ ...parseJsonOr(doc.authority_response), ftaMls: fta });
     if (mls.responseCode === 'RE') {
-      const rules = mls.rules.length ? mls.rules : (mls.descriptions.length ? mls.descriptions.map((d) => ({ code: null, text: d })) : []);
-      const messages = rules.map((r) => ({ severity: 'error', code: r.code || (/\[([^\]]+)\]/.exec(r.text || '') || [])[1] || 'FTA_RE', message: `FTA: ${r.text || r.code}` }));
-      fta.messages = messages.length ? messages : [{ severity: 'error', code: 'FTA_RE', message: 'FTA rejected the Tax Data Document' }];
-      await setStatus(doc, 'REJECTED', 'fta', 'REJECTED', { ...base, responseCode: 'RE', messages: fta.messages },
-        { authority_response: JSON.stringify({ ...parseJsonOr(doc.authority_response), ...patch }), next_poll_at: null });
+      await setStatus(doc, 'REJECTED', 'fta', 'REJECTED', details,
+        { authority_response: authority, validation: mergeFtaValidation(doc.validation, details.messages), next_poll_at: null });
     } else if (mls.responseCode === 'AP') {
-      await setStatus(doc, 'ACCEPTED', 'fta', 'ACCEPTED', { ...base, responseCode: 'AP', reference: mlsId },
-        { authority_ref: mlsId || mls.reference || doc.authority_ref, authority_response: JSON.stringify({ ...parseJsonOr(doc.authority_response), ...patch }), accepted_at: now(), next_poll_at: null });
+      await setStatus(doc, 'ACCEPTED', 'fta', 'ACCEPTED', details,
+        { authority_ref: fta.mlsId || mls.reference || doc.authority_ref, authority_response: authority, accepted_at: now(), next_poll_at: null });
     } else {
-      await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify({ ...parseJsonOr(doc.authority_response), ...patch }), now(), doc.id);
-      await audit(doc.id, 'fta', 'FTA_MLS_RECEIVED', doc.status, doc.status, { ...base, responseCode: mls.responseCode || null });
+      await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?').run(authority, now(), doc.id);
+      await audit(doc.id, 'fta', 'FTA_MLS_RECEIVED', doc.status, doc.status, details);
     }
+  }
+
+  // Re-reads the stored FTA and buyer MLS pushes with the current parser and rewrites, in place,
+  // the details of their history events, the FTA data on the document and its validation list.
+  // No event is added and no status changes. audit_log is append-only, so its update guard is
+  // lifted only while this runs, and put back afterwards.
+  async function reparsePushes({ docNumber = null, all = false } = {}) {
+    if (!docNumber && !all) throw new ActionError('Give a document number or all', 400);
+    const rows = await db.prepare(`SELECT p.id, p.body, p.kind, p.document_id FROM drc_pushes p
+        JOIN documents d ON d.id = p.document_id
+        WHERE p.duplicate_of IS NULL AND p.kind IN ('FTA_MLS', 'BUYER_MLS') ${docNumber ? 'AND d.doc_number = ?' : ''}
+        ORDER BY p.id`).all(...(docNumber ? [docNumber] : []));
+    const documents = new Set();
+    let events = 0;
+    await withAuditUpdateAllowed(db, async () => {
+      for (const p of rows) {
+        const info = readPush(p.body);
+        const doc = await getRow(p.document_id);
+        if (!doc) continue;
+        const mls = parseMls(info.content);
+        const eventNames = info.kind === 'FTA_MLS' ? ['REJECTED', 'ACCEPTED'] : ['BUYER_AP_RECEIVED', 'BUYER_AP_CONFIRMED', 'BUYER_AP_REJECTED', 'BUYER_AP_MLS'];
+        const details = mlsDetails(info, { pushId: p.id, documentName: info.documentName }, mls, info.kind === 'FTA_MLS' ? 'FTA: ' : 'Buyer AP: ');
+        const marks = eventNames.map((e) => `'${e}'`).join(',');
+        for (const ev of await db.prepare(`SELECT id, details FROM audit_log WHERE document_id = ? AND event IN (${marks})`).all(doc.id)) {
+          const old = parseJsonOr(ev.details);
+          if (old.pushId !== p.id) continue;
+          await db.prepare('UPDATE audit_log SET details = ? WHERE id = ?').run(JSON.stringify({ ...old, ...details }), ev.id);
+          events++;
+        }
+        const prev = parseJsonOr(doc.authority_response);
+        if (info.kind === 'FTA_MLS') {
+          const fta = { ...(prev.ftaMls || {}), ...details, mlsId: localText('ID', info.content), rules: mls.rules };
+          const validation = mls.responseCode === 'RE' ? mergeFtaValidation(doc.validation, details.messages) : doc.validation;
+          await db.prepare('UPDATE documents SET authority_response = ?, validation = ? WHERE id = ?')
+            .run(JSON.stringify({ ...prev, ftaMls: fta }), validation, doc.id);
+        } else if (prev.buyerMls) {
+          await db.prepare('UPDATE documents SET authority_response = ? WHERE id = ?')
+            .run(JSON.stringify({ ...prev, buyerMls: { ...prev.buyerMls, ...details } }), doc.id);
+        }
+        documents.add(doc.id);
+      }
+    });
+    return { pushes: rows.length, documents: documents.size, events };
   }
 
   // An incoming invoice (CREATE / Invoice): stored as an incoming document, not a submission.
@@ -755,7 +840,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     ingest, ingestCsv, ingestXml, update, applyFixes, revalidate, submit, discard, cancel, refresh,
     list, get, dashboard, auditLog, tick, kick, submitOne, pollOne, startWorker, audit,
     storeDrcPush, processDrcPush, recordDrcPush, drcIdle, listDrcPushes, drcPushContent, drcPushFile, attachmentsFor, docNumberOf,
-    unmatchedPushes, listIncoming, incomingXml,
+    unmatchedPushes, listIncoming, incomingXml, reparsePushes,
   };
 }
 

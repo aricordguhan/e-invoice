@@ -244,23 +244,77 @@ function classifyPush(info) {
   return 'UNKNOWN';
 }
 
-// A Message Level Response (UBL ApplicationResponse). Namespace-tolerant. Returns the
-// sender, the response code (AB, AP, RE), the rule messages (one per status reason,
-// with its code, e.g. ibr-tdd-58), the other descriptions, and the referenced ID.
+// Entities in text read from XML (&amp; first, so &amp;lt; stays &lt; in the text).
+function unescapeXml(s) {
+  return String(s)
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (m, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (m, n) => String.fromCodePoint(Number(n)))
+    .replace(/&amp;/g, '&');
+}
+// One line of text: entities decoded, whitespace collapsed.
+const cleanText = (v) => (v == null ? '' : unescapeXml(String(v)).replace(/\s+/g, ' ').trim());
+// The rule code of a message: the leading [ibr-tdd-58] token, or null.
+const bracketCode = (text) => (/^\[([^\]]+)\]/.exec(text || '') || [])[1] || null;
+// Removes every block of one element (by local name), including its children.
+const stripBlocks = (name, src) => String(src || '').replace(new RegExp(`<(?:[\\w.-]+:)?${name}(?:\\s[^>]*)?>[\\s\\S]*?</(?:[\\w.-]+:)?${name}>`, 'g'), '');
+
+// One LineResponse: its text (the rule message), the rule code, the reason code (BV, BW, FD, SV ...)
+// and the XPath of the element it is about. The reason code is never used as the text.
+function lineRule(block) {
+  const response = localBlocks('Response', block)[0] || '';
+  const reasonCode = localText('StatusReasonCode', block) || null;
+  const text = cleanText(localText('Description', response)
+    || localText('StatusReason', block)
+    || localText('Description', block)
+    || '');
+  return {
+    code: bracketCode(text) || reasonCode,
+    reasonCode,
+    path: cleanText(localText('LineID', block)) || null,
+    text,
+  };
+}
+
+// A Message Level Response (UBL ApplicationResponse), read by local names, so a default
+// namespace and prefixed elements both work. Returns:
+//   sender        SenderParty/EndpointID (e.g. 000773 for the FTA, 000237-MLS.EU10 for the buyer AP)
+//   responseCode  DocumentResponse/Response/ResponseCode (AP, AB or RE)
+//   summary       the document-level Description ("Validation failed with 2 issue(s)" ...)
+//   reference     DocumentReference/ID
+//   rules         one per LineResponse: { code, reasonCode, path, text }. Fallback when no
+//                 LineResponse carries text: every Description except the summary.
+//   reasons       the texts of the rules (for the buyer MLS: the summary is added first)
 function parseMls(xml) {
   const src = String(xml || '');
-  const sender = (localBlocks('SenderParty', src)[0] && localText('EndpointID', localBlocks('SenderParty', src)[0])) || '';
-  const responseBlock = localBlocks('DocumentResponse', src)[0] || src;
-  const responseCode = localText('ResponseCode', responseBlock) || '';
-  const rules = [];
-  for (const status of localBlocks('Status', src)) {
-    const text = localText('StatusReason', status);
-    const code = localText('StatusReasonCode', status);
-    if (text || code) rules.push({ code: code || ((/\[([^\]]+)\]/.exec(text || '') || [])[1] || null), text: text || code });
+  const sender = cleanText(localText('EndpointID', localBlocks('SenderParty', src)[0] || '')) || '';
+  const docResp = localBlocks('DocumentResponse', src)[0] || '';
+  const header = stripBlocks('LineResponse', docResp);
+  const response = localBlocks('Response', header)[0] || '';
+  const responseCode = cleanText(localText('ResponseCode', response) || localText('ResponseCode', header)) || '';
+  const summary = cleanText(localText('Description', response)) || null;
+  const reference = cleanText(localText('ID', localBlocks('DocumentReference', header)[0] || '')) || null;
+
+  let rules = localBlocks('LineResponse', docResp).map(lineRule).filter((r) => r.text);
+  const descriptions = localBlocks('Description', src).map(cleanText).filter(Boolean);
+  if (!rules.length) {
+    // Fallback: no per-line text, so the document-level descriptions (except the summary) are the rules.
+    rules = descriptions.filter((d) => d !== summary).map((text) => ({ code: bracketCode(text), reasonCode: null, path: null, text }));
   }
-  const descriptions = localBlocks('Description', src).map((d) => d.replace(/<[^>]+>/g, '').trim()).filter(Boolean);
-  const reference = localText('ID', localBlocks('DocumentReference', src)[0] || '') || null;
-  return { sender, responseCode, rules, descriptions, reference };
+  return { sender, senderEndpoint: sender, responseCode, summary, reference, rules, reasons: rules.map((r) => r.text), descriptions };
+}
+
+// Messages for the history and the validation list, from a parsed MLS.
+//   FTA (RE): one error per rule; without rules, one error with the summary.
+//   Accepted (AP / AB): info messages, one per rule (usually none).
+// prefix: "FTA: " for the tax authority, "Buyer AP: " for the buyer's access point.
+function mlsMessages(parsed, { prefix = 'FTA: ' } = {}) {
+  const severity = parsed.responseCode === 'RE' ? 'error' : 'info';
+  if (!parsed.rules.length) {
+    if (severity === 'error') return [{ severity, code: 'FTA_RE', reasonCode: null, path: null, message: `${prefix}${parsed.summary || 'Rejected'}` }];
+    return [];
+  }
+  return parsed.rules.map((r) => ({ severity, code: r.code || 'MLS', reasonCode: r.reasonCode, path: r.path, message: `${prefix}${r.text}` }));
 }
 
 // Human-readable kind label for the attachments list.
@@ -292,5 +346,5 @@ function incomingFields(xml) {
 
 module.exports = {
   escapeHtml, parsePush, drcPushLabel, attachmentFileName, safeFileBase, prettyXml, renderInvoiceHtml, xmlViewPage,
-  readPush, classifyPush, parseMls, kindLabel, decodePushContent, localText, incomingFields, PUSH_KIND,
+  readPush, classifyPush, parseMls, mlsMessages, unescapeXml, kindLabel, decodePushContent, localText, incomingFields, PUSH_KIND,
 };

@@ -1,0 +1,26 @@
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><ns0:DcpPushService xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"><Action>CREATE</Action><AltPartnerId>0235:1000619393</AltPartnerId><Country>AE</Country><Document><DocumentId>FDC-EXT-TEST-0015</DocumentId><DocumentType>MessageLevelResponse</DocumentType><DocumentName>FDC-EXT-TEST-0015</DocumentName><ContentType>application/xml</ContentType><SchemaVersion>01</SchemaVersion><Content>PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHVibDpBcHBsaWNhdGlvblJl
+c3BvbnNlIHhtbG5zOnVibD0idXJuOm9hc2lzOm5hbWVzOnNwZWNpZmljYXRpb246dWJsOnNjaGVt
+YTp4c2Q6QXBwbGljYXRpb25SZXNwb25zZS0yIgogICAgICAgICAgICAgICAgICAgICAgICAgeG1s
+bnM6Y2FjPSJ1cm46b2FzaXM6bmFtZXM6c3BlY2lmaWNhdGlvbjp1Ymw6c2NoZW1hOnhzZDpDb21t
+b25BZ2dyZWdhdGVDb21wb25lbnRzLTIiCiAgICAgICAgICAgICAgICAgICAgICAgICB4bWxuczpj
+YmM9InVybjpvYXNpczpuYW1lczpzcGVjaWZpY2F0aW9uOnVibDpzY2hlbWE6eHNkOkNvbW1vbkJh
+c2ljQ29tcG9uZW50cy0yIgogICAgICAgICAgICAgICAgICAgICAgICAgeG1sbnM9Imh0dHA6Ly93
+d3cudW5lY2Uub3JnL2NlZmFjdC9uYW1lc3BhY2VzL1N0YW5kYXJkQnVzaW5lc3NEb2N1bWVudEhl
+YWRlciI+CiAgIDxjYmM6Q3VzdG9taXphdGlvbklEPnVybjpwZXBwb2w6ZWRlYzptbHM6MS4wPC9j
+YmM6Q3VzdG9taXphdGlvbklEPgogICA8Y2JjOlByb2ZpbGVJRD51cm46cGVwcG9sOmVkZWM6bWxz
+PC9jYmM6UHJvZmlsZUlEPgogICA8Y2JjOklEPk1MUy1GREMtRVhULVRFU1QtMDAxNTwvY2JjOklE
+PgogICA8Y2JjOklzc3VlRGF0ZT4yMDI2LTEyLTAzPC9jYmM6SXNzdWVEYXRlPgogICA8Y2JjOklz
+c3VlVGltZT4wNjo0Nzo1OVo8L2NiYzpJc3N1ZVRpbWU+CiAgIDxjYWM6U2VuZGVyUGFydHk+CiAg
+ICAgIDxjYmM6RW5kcG9pbnRJRCBzY2hlbWVJRD0iMDI0MiI+MDAwMjM3LU1MUy5FVTEwPC9jYmM6
+RW5kcG9pbnRJRD4KICAgPC9jYWM6U2VuZGVyUGFydHk+CiAgIDxjYWM6UmVjZWl2ZXJQYXJ0eT4K
+ICAgICAgPGNiYzpFbmRwb2ludElEIHNjaGVtZUlEPSIwMjQyIj4wMDAyMzctTUxTLkVVMTA8L2Ni
+YzpFbmRwb2ludElEPgogICA8L2NhYzpSZWNlaXZlclBhcnR5PgogICA8Y2FjOkRvY3VtZW50UmVz
+cG9uc2U+CiAgICAgIDxjYWM6UmVzcG9uc2U+CiAgICAgICAgIDxjYmM6UmVzcG9uc2VDb2RlPkFQ
+PC9jYmM6UmVzcG9uc2VDb2RlPgogICAgICAgICA8Y2JjOkRlc2NyaXB0aW9uPk1lc3NhZ2UgZGVs
+aXZlcmVkIHRvd2FyZHMgQzQgd2l0aCBjb25maXJtYXRpb248L2NiYzpEZXNjcmlwdGlvbj4KICAg
+ICAgPC9jYWM6UmVzcG9uc2U+CiAgICAgIDxjYWM6RG9jdW1lbnRSZWZlcmVuY2U+CiAgICAgICAg
+IDxjYmM6SUQ+NDY4RjUxMzE0MUE1NEVGQ0JGNTZEQ0VCNjE5NUYzMEM8L2NiYzpJRD4KICAgICAg
+ICAgPGNiYzpEb2N1bWVudFR5cGVDb2RlPjM4MDwvY2JjOkRvY3VtZW50VHlwZUNvZGU+CiAgICAg
+IDwvY2FjOkRvY3VtZW50UmVmZXJlbmNlPgogICA8L2NhYzpEb2N1bWVudFJlc3BvbnNlPgo8L3Vi
+bDpBcHBsaWNhdGlvblJlc3BvbnNlPgo=
+</Content><Attachments/><AdditionalInfo><item><Key>Country</Key><Value>AE</Value></item><item><Key>DOCUMENTID</Key><Value>urn:oasis:names:specification:ubl:schema:xsd:ApplicationResponse-2::ApplicationResponse##urn:peppol:edec:mls:1.0::2.1</Value></item><item><Key>Country</Key><Value>AE</Value></item><item><Key>DocumentType</Key><Value>MessageLevelResponse</Value></item><item><Key>FlowDirection</Key><Value>Inbound</Value></item><item><Key>NetworkType</Key><Value>PEPPOL</Value></item><item><Key>mlsType</Key><Value/></item><item><Key>mlsTo</Key><Value/></item><item><Key>pdfA3</Key><Value/></item><item><Key>CDAR224_InvoiceXml</Key><Value/></item><item><Key>CDAR224_InvoiceType</Key><Value/></item><item><Key>CDAR224_InstanceIdentifier</Key><Value/></item><item><Key>dcpAuthenticatedUserName</Key><Value>peppol_apgs_support@sap.com</Value></item><item><Key>dcpApplicationPlan</Key><Value>test</Value></item><item><Key>C5PeppolIdSuffix</Key><Value>TEST</Value></item><item><Key>C5AuthUser</Key><Value>peppol_apgs_support@sap.com</Value></item><item><Key>DocumentInstanceIdentifier</Key><Value>MLS-FDC-EXT-TEST-0015</Value></item><item><Key>MLSFrom</Key><Value>C3</Value></item><item><Key>supplierCompanyId</Key><Value>:</Value></item><item><Key>buyerCompanyId</Key><Value>:</Value></item><item><Key>START_TIMESTAMP</Key><Value>1796280479.645083</Value></item><item><Key>System-Type</Key><Value>TEST</Value></item><item><Key>Enable-Logging</Key><Value>YES</Value></item><item><Key>ReceiverType</Key><Value>E</Value></item><item><Key>ProcessType</Key><Value>PEPPOL_INCOMING</Value></item><item><Key>ProcessSubType</Key><Value>MESSAGE_LEVEL_RESPONSE</Value></item><item><Key>BusinessSystem</Key><Value>S/4PublicCloud</Value></item><item><Key>Qualifier</Key><Value/></item></AdditionalInfo><IsEncrypted>-</IsEncrypted></Document><OrganizationId>0242:000237-MLS.EU10</OrganizationId><Process>PEPPOLINVINPUSH</Process><ReceiverId>0235:1000619393</ReceiverId><System>EDOCAPP</System><Version>2.0</Version></ns0:DcpPushService></soap:Body></soap:Envelope>

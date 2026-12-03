@@ -537,4 +537,6 @@ async function findSourceSystemByKey(db, key, pepper) {
 module.exports = {
   openDb, openDatabase, withTransaction, bootstrap, findSourceSystemByKey, hashSecret, verifySecret,
   hashApiKey, legacyHashApiKey, newApiKey, KEY_SCHEME,
+  // The append-only guard on audit_log, per database (used only by the reparse repair, see service.js).
+  AUDIT_UPDATE_TRIGGER: { sqlite: "CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END", mysql: MYSQL_TRIGGERS.audit_no_update },
 };

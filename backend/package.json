@@ -17,7 +17,8 @@
     "drc": "node scripts/drc-check.js",
     "db:check": "node scripts/db-check.js",
     "drc:replay": "node scripts/drc-replay.js",
-    "template:make": "node scripts/make-template.js"
+    "template:make": "node scripts/make-template.js",
+    "reparse-pushes": "node scripts/reparse-pushes.js"
   },
   "dependencies": {
     "dotenv": "^17.4.2",

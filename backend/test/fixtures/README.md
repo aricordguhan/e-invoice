@@ -1,11 +1,20 @@
 # SAP DRC push fixtures
 
-These files are SYNTHETIC. They follow the format of the pushes SAP DRC sends
-(DcpPushService, base64 Content wrapped over several lines), with made-up
-identifiers and the `SYNTHETIC-PARTNER` AltPartnerId. They were written by hand
-because the production drc_pushes rows were not available to the author.
+## real-push-<id>-<kind>.xml (production)
 
-To replace them with real bodies: export `drc_pushes.body` rows (for example
-`SELECT body FROM drc_pushes WHERE id IN (...)`) into `drc-push-*.xml` with the
-same names, and check that the tests still pass. Do not commit real customer data:
-remove invoice numbers, party names and tax IDs first.
+Full DcpPushService bodies exported from the `drc_pushes` table of the production
+database (ids in the file name). They are the reference for the parsers:
+
+- `real-push-36-delivery_receipt.xml`   SEND / Response: receipt from the buyer's access point, document FDC-EXT-TEST-0016
+- `real-push-37-tdd_receipt.xml`        MAP_AND_SEND_TDD / Response: receipt from the FTA (C5)
+- `real-push-38-fta_mls.xml`            CREATE / MessageLevelResponse from the FTA (000773): RE with two rule messages
+- `real-push-39-buyer_mls.xml`          CREATE / MessageLevelResponse from the buyer's access point: AP
+- `real-push-34-buyer_mls.xml`, `real-push-35-fta_mls.xml`   the same kinds for FDC-EXT-TEST-0015
+
+Invoice numbers, party data and tax IDs are real: do not copy these files into
+public places or into bug reports.
+
+## synthetic-*.xml (hand-written, not production)
+
+- `synthetic-fta-mls-ap.xml`        an FTA acceptance (AP): no production row with this verdict was available
+- `synthetic-incoming-invoice.xml`  an incoming UBL invoice (CREATE / Invoice): no production row was available
