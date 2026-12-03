@@ -40,11 +40,30 @@ function checkPushAuth(header, pushUser, pushPassword) {
   return { ok: true, reason: null, info };
 }
 
+// Token authentication for /api/v1/drc/push/:token. The token is the path segment;
+// it must equal DRC_PUSH_TOKEN (constant time), and, when DRC_PUSH_SYSTEM_ID lists
+// systems, the systemid header must be one of them. Returns { ok, reason }.
+function checkPushToken(token, systemId, pushToken, allowedSystemIds = []) {
+  if (!pushToken) return { ok: false, reason: 'no push token configured' };
+  const given = Buffer.from(String(token ?? ''));
+  const want = Buffer.from(pushToken);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return { ok: false, reason: 'wrong token' };
+  if (allowedSystemIds.length && !allowedSystemIds.includes(systemId)) {
+    return { ok: false, reason: systemId ? 'systemid not allowed' : 'no systemid header' };
+  }
+  return { ok: true, reason: null };
+}
+
+// The request path as logged: the token segment of /api/v1/drc/push/<token> is never printed.
+function redactPushPath(url) {
+  return String(url).replace(/^(\/api\/v1\/drc\/push)\/[^?]*/, '$1/<redacted>');
+}
+
 // The "[drc push-in]" lines for one request: the request line, the reason for a
 // 401 (or 503), then every header with secrets redacted.
 function logPushIn(log, req, { info, result, reason = null }) {
   const at = new Date().toISOString();
-  log(`[drc push-in] ${at} ${req.method} ${oneLine(safeUrl(req.originalUrl))} ct=${oneLine(req.get('content-type'))} `
+  log(`[drc push-in] ${at} ${req.method} ${oneLine(redactPushPath(safeUrl(req.originalUrl)))} ct=${oneLine(req.get('content-type'))} `
     + `len=${oneLine(req.get('content-length'))} ua=${oneLine(req.get('user-agent'))} `
     + `auth=${info.scheme} user=${oneLine(info.user)} result=${result}`);
   if (reason) log(`[drc push-in]   reason: ${reason}`);
@@ -53,4 +72,4 @@ function logPushIn(log, req, { info, result, reason = null }) {
   }
 }
 
-module.exports = { authInfo, checkPushAuth, logPushIn };
+module.exports = { authInfo, checkPushAuth, checkPushToken, redactPushPath, logPushIn, oneLine };

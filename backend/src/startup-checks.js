@@ -20,10 +20,10 @@ function startupWarnings(config, { appDir = APP_DIR } = {}) {
     }
   }
 
-  const missing = [['pushUser', 'DRC_PUSH_USER'], ['pushPassword', 'DRC_PUSH_PASSWORD']]
-    .filter(([key]) => !config.drc?.[key]).map(([, name]) => name);
-  if (missing.length) {
-    warnings.push(`${missing.join(' and ')} not set: SAP DRC pushes to /api/v1/drc/push will be refused (HTTP 503).`);
+  // SAP DRC pushes need one way in: Basic auth (DRC_PUSH_USER and DRC_PUSH_PASSWORD) or the token in the URL (DRC_PUSH_TOKEN).
+  const hasBasic = Boolean(config.drc?.pushUser && config.drc?.pushPassword);
+  if (!hasBasic && !config.drc?.pushToken) {
+    warnings.push('DRC_PUSH_USER and DRC_PUSH_PASSWORD, and DRC_PUSH_TOKEN, are not set: SAP DRC pushes to /api/v1/drc/push will be refused (HTTP 503).');
   }
 
   return warnings;

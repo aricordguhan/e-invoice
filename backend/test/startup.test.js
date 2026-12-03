@@ -10,7 +10,7 @@ const { testConfig } = require('./helpers');
 const OUTSIDE = path.join(os.tmpdir(), 'edoc-startup-test', 'edoc.db');
 const PUSH = { DRC_PUSH_USER: 'drc-test-user', DRC_PUSH_PASSWORD: 'drc-test-password-0123456789' };
 const dbWarning = (w) => w.some((x) => /DATABASE_PATH resolves inside the application folder/.test(x));
-const pushWarning = (w) => w.some((x) => /DRC_PUSH_USER and DRC_PUSH_PASSWORD not set/.test(x));
+const pushWarning = (w) => w.some((x) => /DRC_PUSH_USER and DRC_PUSH_PASSWORD, and DRC_PUSH_TOKEN, are not set/.test(x));
 
 test('a database file inside the app folder gets a warning (Hostinger overwrites that folder)', () => {
   const config = testConfig({ DATABASE_PATH: 'data/edoc.db', ...PUSH });
@@ -44,8 +44,9 @@ test('COOKIE_SECURE=1 makes Express trust the reverse proxy; otherwise it does n
   assert.equal(plain.get('trust proxy'), false);
 });
 
-test('DRC_PUSH_REPLY accepts only soap, soap-full and empty', () => {
-  assert.equal(testConfig({}).drc.pushReply, 'soap');
+test('DRC_PUSH_REPLY accepts envelope (the default), soap, soap-full and empty', () => {
+  assert.equal(testConfig({}).drc.pushReply, 'envelope');
+  assert.equal(testConfig({ DRC_PUSH_REPLY: 'soap' }).drc.pushReply, 'soap');
   assert.equal(testConfig({ DRC_PUSH_REPLY: 'SOAP-FULL' }).drc.pushReply, 'soap-full');
   assert.throws(() => testConfig({ DRC_PUSH_REPLY: 'json' }), /DRC_PUSH_REPLY must be/);
 });

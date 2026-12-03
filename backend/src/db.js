@@ -262,6 +262,10 @@ function openDb(file) {
   for (const [name, def] of SOURCE_SYSTEM_COLUMNS) {
     if (!have.has(name)) db.exec(`ALTER TABLE source_systems ADD COLUMN ${name} ${def}`);
   }
+  const havePush = new Set(db.prepare('PRAGMA table_info(drc_pushes)').all().map((c) => c.name));
+  for (const [name, def] of DRC_PUSH_COLUMNS) {
+    if (!havePush.has(name)) db.exec(`ALTER TABLE drc_pushes ADD COLUMN ${name} ${def}`);
+  }
   const haveUser = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
   for (const [name, def] of USER_COLUMNS) {
     if (!haveUser.has(name)) db.exec(`ALTER TABLE users ADD COLUMN ${name} ${def}`);
@@ -269,6 +273,19 @@ function openDb(file) {
   db.client = 'sqlite';
   return db;
 }
+
+// Columns added to drc_pushes for token-authenticated pushes (systemid and partnerid
+// from the request headers, and the body length in bytes). "at" is received_at.
+const DRC_PUSH_COLUMNS = [
+  ['systemid', 'TEXT'],
+  ['partnerid', 'TEXT'],
+  ['length', 'INTEGER'],
+];
+const MYSQL_DRC_PUSH_COLUMNS = [
+  ['systemid', 'VARCHAR(255) NULL'],
+  ['partnerid', 'VARCHAR(255) NULL'],
+  ['length', 'BIGINT NULL'],
+];
 
 // Columns added to users after the first release. Existing databases get them
 // by migration; new ones get them the same way, right after the table exists.
@@ -345,6 +362,10 @@ async function openMysql(settings, { log = console.log } = {}) {
   const haveUser = new Set((await query("SELECT COLUMN_NAME AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'")).map((r) => r.n));
   for (const [name, def] of MYSQL_USER_COLUMNS) {
     if (!haveUser.has(name)) await query(`ALTER TABLE users ADD COLUMN ${name} ${def}`);
+  }
+  const havePush = new Set((await query("SELECT COLUMN_NAME AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'drc_pushes'")).map((r) => r.n));
+  for (const [name, def] of MYSQL_DRC_PUSH_COLUMNS) {
+    if (!havePush.has(name)) await query(`ALTER TABLE drc_pushes ADD COLUMN ${name} ${def}`);
   }
   const have = new Set((await query('SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()')).map((r) => r.n));
   for (const [name, sql] of Object.entries(MYSQL_TRIGGERS)) {

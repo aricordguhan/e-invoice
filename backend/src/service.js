@@ -485,9 +485,11 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   // are sometimes base64-encoded, so those parts are decoded for matching.
   // Stores a push exactly as received: one INSERT, the only work done before
   // the reply to SAP. Matching and status changes follow in processDrcPush.
-  async function storeDrcPush({ body, contentType }) {
-    const info = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id) VALUES (?,?,?,?)')
-      .run(now(), contentType, body, null);
+  // systemid, partnerid and length come from the request (null when absent).
+  async function storeDrcPush({ body, contentType, systemId = null, partnerId = null }) {
+    const length = Buffer.byteLength(body, 'utf8');
+    const info = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id, systemid, partnerid, length) VALUES (?,?,?,?,?,?,?)')
+      .run(now(), contentType, body, null, systemId, partnerId, length);
     return Number(info.lastInsertRowid);
   }
 

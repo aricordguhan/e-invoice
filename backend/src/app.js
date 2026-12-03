@@ -8,7 +8,7 @@ const { COMMON_RULES } = require('./validation');
 const { checkExcel, XLSX_MIME } = require('./excel');
 const { renderInvoiceHtml, prettyXml, xmlViewPage, safeFileBase } = require('./views');
 const { createDrcCatch } = require('./drc-catch');
-const { checkPushAuth, logPushIn } = require('./drc-push-in');
+const { checkPushAuth, checkPushToken, logPushIn, oneLine } = require('./drc-push-in');
 
 // Headers for pages that show stored text: scripts are blocked, so only the page's own style runs.
 const DISPLAY_HEADERS = {
@@ -24,12 +24,16 @@ function operationName(body) {
 }
 
 // Replies to a SAP DRC push, in the shape chosen by DRC_PUSH_REPLY:
-//   soap       the reply the app has always sent (text/xml, soapenv prefix)
+//   envelope   (default) HTTP 200, text/xml, an empty SOAP envelope: <soap:Body/>
+//   soap       the reply the app sent before the envelope mode (text/xml, soapenv prefix)
 //   soap-full  the same empty DcpPushServiceResponse, with the "soap-env" prefix and the
 //              full Content-Type; for when SAP's push target expects the complete envelope
 //   empty      HTTP 200 with no body
 function sendDrcReply(res, body, mode) {
   if (mode === 'empty') return res.status(200).end();
+  if (mode === 'envelope') {
+    return res.status(200).type('text/xml').send('<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body/></soap:Envelope>');
+  }
   if (!/Envelope/.test(body)) return res.json({ ok: true });
   if (mode === 'soap-full') {
     return res.status(200).type('text/xml; charset=utf-8').send('<?xml version="1.0" encoding="utf-8"?>'
@@ -68,34 +72,49 @@ function createApp({ db, config }) {
   });
 
   // ---- SAP DRC push (validation errors / status from the BTP destination) ----
+  // Two paths, one handler: /api/v1/drc/push (Basic auth, as before) and
+  // /api/v1/drc/push/:token (for SAP pushes that send no Authorization header: the
+  // token is in the URL, and DRC_PUSH_SYSTEM_ID can limit it to some systemid values).
   // Any method. Every request is logged ("[drc push-in]", see drc-push-in.js) before it is
   // answered. GET/HEAD with "X-CSRF-Token: fetch" is the S/4-style handshake: 200 without auth.
   // Registered before the JSON/XML parsers so the body is kept exactly as sent.
-  app.all('/api/v1/drc/push', express.text({ type: () => true, limit: '25mb' }), async (req, res) => {
-    const { pushUser, pushPassword } = config.drc || {};
+  const drcPushBody = express.text({ type: () => true, limit: '25mb' });
+  const drcPush = async (req, res) => {
+    const { pushUser, pushPassword, pushToken, pushSystemIds } = config.drc || {};
     const handshake = ['GET', 'HEAD'].includes(req.method) && String(req.get('x-csrf-token') || '').toLowerCase() === 'fetch';
-    const check = checkPushAuth(req.get('authorization'), pushUser, pushPassword);
-    const configured = Boolean(pushUser && pushPassword);
-    const result = handshake ? 200 : !configured ? 503 : check.ok ? 200 : 401;
-    const reason = result === 503 ? 'DRC_PUSH_USER and DRC_PUSH_PASSWORD are not set' : result === 401 ? check.reason : null;
-    logPushIn(console.log, req, { info: check.info, result, reason });
+    const basic = checkPushAuth(req.get('authorization'), pushUser, pushPassword);
+    const onToken = req.params.token !== undefined;
+    const token = onToken ? checkPushToken(req.params.token, req.get('systemid'), pushToken, pushSystemIds) : null;
+    const configured = Boolean((pushUser && pushPassword) || pushToken);
+    const accepted = basic.ok || Boolean(token?.ok);
+    const result = handshake ? 200 : !configured ? 503 : accepted ? 200 : 401;
+    // On the token path a failed token check is the reason to give; otherwise the Basic-auth reason.
+    const reason = result === 503 ? 'DRC_PUSH_USER/DRC_PUSH_PASSWORD and DRC_PUSH_TOKEN are not set'
+      : result === 401 ? (token && !token.ok ? token.reason : basic.reason) : null;
+    logPushIn(console.log, req, { info: basic.info, result, reason });
 
     if (handshake) return res.set('x-csrf-token', 'dummy').status(200).end();
-    if (result === 503) return res.status(503).json({ error: 'DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD' });
+    if (result === 503) return res.status(503).json({ error: 'DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD, or DRC_PUSH_TOKEN' });
     if (result === 401) { res.set('WWW-Authenticate', 'Basic realm="drc-push"'); return res.status(401).json({ error: 'Unauthorized' }); }
+    console.log(`[drc push-in]   accepted by: ${basic.ok ? 'basic auth' : 'token'}`);
     const body = typeof req.body === 'string' ? req.body : '';
     if (req.method !== 'POST') return res.status(200).end();
     // Logged so the request can be compared with what SAP sends. No base64
     // content and no credentials: only the header values and the operation name.
+    const systemId = req.get('systemid') || null;
+    const partnerId = req.get('partnerid') || null;
+    const operation = operationName(body) || '-';
     console.log(`[drc push] Content-Type=${req.get('content-type') || '-'} SOAPAction=${req.get('soapaction') || '-'} `
-      + `operation=${operationName(body) || '-'} bytes=${body.length} reply=${config.drc.pushReply}`);
+      + `operation=${operation} bytes=${body.length} reply=${config.drc.pushReply}`);
+    console.log(`[drc push-in]   accepted: systemid=${oneLine(systemId)} partnerid=${oneLine(partnerId)} operation=${operation} bytes=${Buffer.byteLength(body, 'utf8')}`);
+    console.log(`[drc push-in]   body (first 2000 characters of ${body.length}):\n${body.slice(0, 2000)}`);
     // Only the INSERT happens before the reply (a cold start should answer SAP quickly).
     // Matching and status changes follow the reply, and are logged below.
     const started = Date.now();
     const contentType = req.get('content-type') || null;
     let pushId = null;
     try {
-      pushId = await svc.storeDrcPush({ body, contentType });
+      pushId = await svc.storeDrcPush({ body, contentType, systemId, partnerId });
     } catch (e) {
       console.error('[drc push] could not store the message:', e.message);
     }
@@ -112,7 +131,11 @@ function createApp({ db, config }) {
       // The raw body is already stored, so nothing received is lost.
       console.error('[drc push] could not process the message (raw body kept):', e.message);
     }
-  });
+  };
+  // Express 4 does not catch a rejected async handler: errors go to next() so the request is answered.
+  const drcPushRoute = (req, res, next) => drcPush(req, res).catch(next);
+  app.all('/api/v1/drc/push', drcPushBody, drcPushRoute);
+  app.all('/api/v1/drc/push/:token', drcPushBody, drcPushRoute);
 
   app.use(express.json({ limit: '25mb' }));
   app.use(express.text({ type: ['text/csv', 'text/plain', 'application/xml', 'text/xml'], limit: '25mb' }));  app.use((req, res, next) => {

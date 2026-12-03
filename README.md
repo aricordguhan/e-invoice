@@ -283,21 +283,39 @@ DRC's status words are mapped to Accepted / Rejected / pending in
 `classify()` in `drc.js`; adjust the word lists once you have seen real replies.
 
 In SOAP mode (`DRC_PROTOCOL=soap`) the app does not poll: DRC's result arrives as
-a push to `/api/v1/drc/push` (Basic auth with `DRC_PUSH_USER` and
-`DRC_PUSH_PASSWORD`). A Schematron rejection from DRC is shown per rule, and the
+a push to `/api/v1/drc/push`. A Schematron rejection from DRC is shown per rule, and the
 document is set to Rejected (not retried). While a document waits for the FTA,
 the cockpit shows the latest SAP milestone (for example "Delivered to buyer").
 
-`DRC_PUSH_REPLY` sets the answer to SAP's push: `soap` (default), `soap-full`
-(the full SOAP 1.1 envelope with the `soap-env` prefix and a `charset` on the
-content type) or `empty` (HTTP 200, no body). Each push is logged with its
-Content-Type, SOAPAction and operation name, without the content or the
-credentials. The app already receives the pushes, so when SAP still shows
-"Failed to push", the reply is the likely cause: try `soap-full` first (it
-matches the reply of SAP's generated ABAP service), then `empty`.
+SAP can authenticate a push in either of two ways, and a push is accepted if either
+one matches:
+
+- **Basic auth**, on `/api/v1/drc/push`, with `DRC_PUSH_USER` and `DRC_PUSH_PASSWORD`.
+- **Token in the URL**, on `/api/v1/drc/push/<token>`, for pushes that send no
+  `Authorization` header. `DRC_PUSH_TOKEN` is the token (at least 32 characters,
+  see "Generating secrets"). If `DRC_PUSH_SYSTEM_ID` is set (comma-separated,
+  e.g. `EDOCAPP`), the request's `systemid` header must also be one of those values.
+  A wrong token or systemid gets HTTP 401, and nothing is stored.
+
+Every accepted push is stored in full in `drc_pushes` (received time, `systemid`,
+`partnerid`, content type, length in bytes, body). Each accepted push is logged with
+its operation name and the first 2000 characters of the body. The token never
+appears in the log: the path is logged as `/api/v1/drc/push/<redacted>`.
+Note that the body is business data, and SAP's `Content` element is base64, so
+the logged text can contain invoice content. Keep the log output private.
+
+`DRC_PUSH_REPLY` sets the answer to SAP's push: `envelope` (default: HTTP 200,
+`text/xml`, an empty `<soap:Envelope>` with `<soap:Body/>`), `soap` (the empty
+`DcpPushServiceResponse` the app sent before), `soap-full` (the full SOAP 1.1
+envelope with the `soap-env` prefix and a `charset` on the content type) or
+`empty` (HTTP 200, no body). The app already receives the pushes, so when SAP
+still shows "Failed to push", the reply is the likely cause: try `soap-full` first
+(it matches the reply of SAP's generated ABAP service), then `empty`. Each push is
+logged with its Content-Type, SOAPAction and operation name.
 
 At start-up the app warns if `DATABASE_PATH` is inside the app folder (Hostinger
-overwrites that folder on each deployment) or if the push credentials are missing.
+overwrites that folder on each deployment) or if neither the Basic-auth pair nor
+`DRC_PUSH_TOKEN` is set.
 
 ## Folder structure
 

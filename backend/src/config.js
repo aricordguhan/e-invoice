@@ -41,7 +41,7 @@ const VARIABLES = [
   'WORKER_INTERVAL_MS', 'RETRY_BASE_MS',
   ...Object.values(CONNECTOR_VARS).flatMap((p) => [`${p}_BASE_URL`, `${p}_CLIENT_ID`, `${p}_CLIENT_SECRET`]),
   'DRC_BASE_URL', 'DRC_TOKEN_URL', 'DRC_CLIENT_ID', 'DRC_CLIENT_SECRET',
-  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_REPLY', 'DRC_CATCH_ALL',
+  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_TOKEN', 'DRC_PUSH_SYSTEM_ID', 'DRC_PUSH_REPLY', 'DRC_CATCH_ALL',
 ];
 
 const DEFAULT_ENV_FILE = path.join(ROOT, '.env');
@@ -98,8 +98,16 @@ function loadConfig(options = {}) {
   if (drcCountries.some((c) => !/^[A-Z]{2}$/.test(c))) throw new ConfigError('DRC_COUNTRIES must be two-letter country codes separated by commas, e.g. AE');
 
   // How /api/v1/drc/push answers SAP DRC: soap (default), soap-full or empty. See app.js.
-  const drcPushReply = (vars.DRC_PUSH_REPLY || 'soap').toLowerCase();
-  if (!['soap', 'soap-full', 'empty'].includes(drcPushReply)) throw new ConfigError('DRC_PUSH_REPLY must be "soap", "soap-full" or "empty"');
+  // envelope (default): HTTP 200 with an empty SOAP envelope. soap / soap-full / empty: see app.js.
+  const drcPushReply = (vars.DRC_PUSH_REPLY || 'envelope').toLowerCase();
+  if (!['envelope', 'soap', 'soap-full', 'empty'].includes(drcPushReply)) throw new ConfigError('DRC_PUSH_REPLY must be "envelope", "soap", "soap-full" or "empty"');
+
+  // Token in the push URL (/api/v1/drc/push/:token), for SAP pushes that send no Authorization header.
+  // Long and random, like the other secrets. Optional list of the systemid values allowed with it.
+  if (vars.DRC_PUSH_TOKEN !== undefined && vars.DRC_PUSH_TOKEN.length < MIN_SECRET_LENGTH) {
+    throw new ConfigError(`DRC_PUSH_TOKEN is too short: use at least ${MIN_SECRET_LENGTH} characters (see README, "Generating secrets").`);
+  }
+  const drcPushSystemIds = (vars.DRC_PUSH_SYSTEM_ID || '').split(',').map((v) => v.trim()).filter(Boolean);
 
   if (vars.DRC_CATCH_ALL !== undefined && !['0', '1'].includes(vars.DRC_CATCH_ALL)) throw new ConfigError('DRC_CATCH_ALL must be 0 or 1');
   const drcCatchAll = vars.DRC_CATCH_ALL === '1';
@@ -170,6 +178,8 @@ function loadConfig(options = {}) {
       // validation errors and status messages to /api/v1/drc/push.
       pushUser: vars.DRC_PUSH_USER || null,
       pushPassword: vars.DRC_PUSH_PASSWORD || null,
+      pushToken: vars.DRC_PUSH_TOKEN || null,
+      pushSystemIds: drcPushSystemIds,
       pushReply: drcPushReply,
       // Diagnostic catch-all for unhandled requests (see drc-catch.js). Off unless DRC_CATCH_ALL=1.
       catchAll: drcCatchAll,

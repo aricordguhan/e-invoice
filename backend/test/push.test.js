@@ -50,8 +50,8 @@ const aeDoc = (docNumber) => ({
 
 const SOAP_ENVELOPE_START = '<soapenv:Envelope';
 
-test('push reply "soap" (default) is the envelope the app has always sent', async () => {
-  const t = await startTestServer(PUSH_ENV);
+test('push reply "soap" is the envelope the app sent before the envelope mode became the default', async () => {
+  const t = await startTestServer({ ...PUSH_ENV, DRC_PUSH_REPLY: 'soap' });
   try {
     const r = await pushSettled(t, pushXml({ docId: 'NOPE-1', content: '<x/>' }));
     assert.equal(r.status, 200);
@@ -99,7 +99,7 @@ test('a wrong push password is refused whatever the reply mode', async () => {
   }
 });
 
-test('every push is logged with content type, SOAPAction and operation, never the content or the password', async () => {
+test('every push is logged with content type, SOAPAction, operation and the start of the body; never the password', async () => {
   const t = await startTestServer(PUSH_ENV);
   try {
     const { logs } = await capture(async () => {
@@ -111,7 +111,8 @@ test('every push is logged with content type, SOAPAction and operation, never th
     assert.match(line, /SOAPAction="urn:sap-com:document:sap:soap:functions:mc-style"/);
     assert.match(line, /operation=n0:DcpPushService /);
     const everything = logs.join('\n');
-    assert.ok(!everything.includes(Buffer.from('<secret-business-text/>').toString('base64')), 'base64 content was logged');
+    // The first 2000 characters of the body are logged on purpose (see app.js), so the body text is there.
+    assert.ok(everything.includes('[drc push-in]   body (first 2000 characters of'), 'the body start was not logged');
     assert.ok(!everything.includes(PUSH_PASSWORD), 'the password was logged');
   } finally {
     t.close();
@@ -128,7 +129,7 @@ test('a push that fails while being processed is still answered with 200 and its
     let r;
     const { errors } = await capture(async () => { r = await pushSettled(t, xml); });
     assert.equal(r.status, 200);
-    assert.match(await r.text(), /DcpPushServiceResponse/);
+    assert.match(await r.text(), /<soap:Body\/>/);
     assert.ok(errors.some((e) => /raw body kept/.test(e)), 'the failure was not logged');
     const stored = t.db.prepare("SELECT body FROM drc_pushes WHERE body LIKE '%PUSH-KEEP-1%'").get();
     assert.ok(stored, 'the raw push was not stored');

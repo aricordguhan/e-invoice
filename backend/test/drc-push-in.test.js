@@ -88,7 +88,7 @@ test('a correct request is logged with auth=Basic, the username, result=200 and 
     let r;
     const logs = await capture(async () => { r = await pushIn(t, { headers: { Authorization: GOOD } }); });
     assert.equal(r.status, 200);
-    assert.match(await r.text(), /<n0:DcpPushServiceResponse/);
+    assert.match(await r.text(), /<soap:Envelope xmlns:soap="http:\/\/schemas.xmlsoap.org\/soap\/envelope\/"><soap:Body\/><\/soap:Envelope>/);
     assert.ok(logs.includes(`auth=Basic user=${PUSH_USER} result=200`), logs);
     assert.ok(!logs.includes('reason:'), 'a reason was logged for a success');
     assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM drc_pushes').get().n, 1);
@@ -172,7 +172,7 @@ test('when the push credentials are not configured the request is logged with re
     let r;
     const logs = await capture(async () => { r = await pushIn(t, { headers: { Authorization: GOOD } }); await r.text(); });
     assert.equal(r.status, 503);
-    assert.ok(logs.includes('result=503') && logs.includes('reason: DRC_PUSH_USER and DRC_PUSH_PASSWORD are not set'));
+    assert.ok(logs.includes('result=503') && logs.includes('reason: DRC_PUSH_USER/DRC_PUSH_PASSWORD and DRC_PUSH_TOKEN are not set'));
   } finally {
     t.close();
   }
