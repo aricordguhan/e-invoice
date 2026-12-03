@@ -1,5 +1,4 @@
 const path = require('node:path');
-const crypto = require('node:crypto');
 const express = require('express');
 const { verifySecret, hashApiKey, findSourceSystemByKey, newApiKey, KEY_SCHEME } = require('./db');
 const { createService, ActionError } = require('./service');
@@ -9,6 +8,7 @@ const { COMMON_RULES } = require('./validation');
 const { checkExcel, XLSX_MIME } = require('./excel');
 const { renderInvoiceHtml, prettyXml, xmlViewPage, safeFileBase } = require('./views');
 const { createDrcCatch } = require('./drc-catch');
+const { checkPushAuth, logPushIn } = require('./drc-push-in');
 
 // Headers for pages that show stored text: scripts are blocked, so only the page's own style runs.
 const DISPLAY_HEADERS = {
@@ -68,16 +68,23 @@ function createApp({ db, config }) {
   });
 
   // ---- SAP DRC push (validation errors / status from the BTP destination) ----
+  // Any method. Every request is logged ("[drc push-in]", see drc-push-in.js) before it is
+  // answered. GET/HEAD with "X-CSRF-Token: fetch" is the S/4-style handshake: 200 without auth.
   // Registered before the JSON/XML parsers so the body is kept exactly as sent.
-  app.post('/api/v1/drc/push', express.text({ type: () => true, limit: '25mb' }), async (req, res) => {
+  app.all('/api/v1/drc/push', express.text({ type: () => true, limit: '25mb' }), async (req, res) => {
     const { pushUser, pushPassword } = config.drc || {};
-    if (!pushUser || !pushPassword) return res.status(503).json({ error: 'DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD' });
-    const m = /^Basic (.+)$/i.exec(req.get('authorization') || '');
-    const given = m ? Buffer.from(m[1], 'base64').toString('utf8') : '';
-    const want = `${pushUser}:${pushPassword}`;
-    const ok = given.length === want.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(want));
-    if (!ok) { res.set('WWW-Authenticate', 'Basic realm="drc-push"'); return res.status(401).json({ error: 'Unauthorized' }); }
+    const handshake = ['GET', 'HEAD'].includes(req.method) && String(req.get('x-csrf-token') || '').toLowerCase() === 'fetch';
+    const check = checkPushAuth(req.get('authorization'), pushUser, pushPassword);
+    const configured = Boolean(pushUser && pushPassword);
+    const result = handshake ? 200 : !configured ? 503 : check.ok ? 200 : 401;
+    const reason = result === 503 ? 'DRC_PUSH_USER and DRC_PUSH_PASSWORD are not set' : result === 401 ? check.reason : null;
+    logPushIn(console.log, req, { info: check.info, result, reason });
+
+    if (handshake) return res.set('x-csrf-token', 'dummy').status(200).end();
+    if (result === 503) return res.status(503).json({ error: 'DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD' });
+    if (result === 401) { res.set('WWW-Authenticate', 'Basic realm="drc-push"'); return res.status(401).json({ error: 'Unauthorized' }); }
     const body = typeof req.body === 'string' ? req.body : '';
+    if (req.method !== 'POST') return res.status(200).end();
     // Logged so the request can be compared with what SAP sends. No base64
     // content and no credentials: only the header values and the operation name.
     console.log(`[drc push] Content-Type=${req.get('content-type') || '-'} SOAPAction=${req.get('soapaction') || '-'} `
