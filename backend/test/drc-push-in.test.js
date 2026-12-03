@@ -88,7 +88,7 @@ test('a correct request is logged with auth=Basic, the username, result=200 and 
     let r;
     const logs = await capture(async () => { r = await pushIn(t, { headers: { Authorization: GOOD } }); });
     assert.equal(r.status, 200);
-    assert.match(await r.text(), /DcpPushServiceResponse xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"\/>/);
+    assert.match(await r.text(), /<Status>SUCCESS<\/Status><\/n0:DcpPushServiceResponse>/);
     assert.ok(logs.includes(`auth=Basic user=${PUSH_USER} result=200`), logs);
     assert.ok(!logs.includes('reason:'), 'a reason was logged for a success');
     assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM drc_pushes').get().n, 1);

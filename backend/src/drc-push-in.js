@@ -77,9 +77,9 @@ function logPushIn(log, req, { info, result, reason = null, debug = false }) {
 
 // The one summary line per push, after it is handled. Never contains the token or credentials.
 //   [drc push] time=… systemid=… action=… documentType=… documentId=… kind=… result=… reply=… duplicate=yes|no
-function pushSummary({ time = new Date().toISOString(), systemId, action, documentType, documentId, kind, result, reply, duplicate = false }) {
+function pushSummary({ time = new Date().toISOString(), systemId, action, documentType, documentId, kind, result, reply, status, duplicate = false }) {
   return `[drc push] time=${oneLine(time)} systemid=${oneLine(systemId)} action=${oneLine(action)} documentType=${oneLine(documentType)} `
-    + `documentId=${oneLine(documentId)} kind=${oneLine(kind)} result=${oneLine(result)} reply=${oneLine(reply)} duplicate=${duplicate ? 'yes' : 'no'}`;
+    + `documentId=${oneLine(documentId)} kind=${oneLine(kind)} result=${oneLine(result)} reply=${oneLine(reply)} status=${oneLine(status)} duplicate=${duplicate ? 'yes' : 'no'}`;
 }
 
 module.exports = { authInfo, checkPushAuth, checkPushToken, redactPushPath, logPushIn, oneLine, pushSummary };

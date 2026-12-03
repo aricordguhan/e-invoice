@@ -16,7 +16,7 @@ const PUSH_PASSWORD = 'drc-test-password-0123456789';
 const AUTH = `Basic ${Buffer.from(`${PUSH_USER}:${PUSH_PASSWORD}`).toString('base64')}`;
 const PUSH_ENV = { DRC_PUSH_USER: PUSH_USER, DRC_PUSH_PASSWORD: PUSH_PASSWORD };
 const TICKET = '5F0A2C9E7B1D4E8FA3C6D2B9E1F07A44';
-const RESPONSE_XML = '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><ns0:DcpPushServiceResponse xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"/></soap:Body></soap:Envelope>';
+const RESPONSE_XML = '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style"><ExternalResponse></ExternalResponse><Message><Code></Code><Description></Description></Message><Status>SUCCESS</Status></n0:DcpPushServiceResponse></soap:Body></soap:Envelope>';
 const today = new Date().toISOString().slice(0, 10);
 
 const fixture = (name) => fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8');
@@ -369,10 +369,10 @@ test('the dedupe key tells pushes apart by DocumentName and content', async () =
 test('the summary line has time, systemid, action, document, kind, result, reply and duplicate; no token', () => {
   const line = pushSummary({
     time: '2026-12-03T06:00:00.000Z', systemId: 'EDOCAPP', action: 'CREATE', documentType: 'Invoice', documentId: 'INC-7001',
-    kind: 'INCOMING_INVOICE', result: 'incoming', reply: 'response', duplicate: false,
+    kind: 'INCOMING_INVOICE', result: 'incoming', reply: 'response', status: 'SUCCESS', duplicate: false,
   });
   assert.equal(line, '[drc push] time=2026-12-03T06:00:00.000Z systemid=EDOCAPP action=CREATE documentType=Invoice documentId=INC-7001 '
-    + 'kind=INCOMING_INVOICE result=incoming reply=response duplicate=no');
+    + 'kind=INCOMING_INVOICE result=incoming reply=response status=SUCCESS duplicate=no');
   assert.match(pushSummary({ result: 'duplicate', duplicate: true }), /duplicate=yes$/);
 });
 
@@ -420,4 +420,77 @@ test('startup warns when the push token has no systemid list', () => {
   assert.ok(startupWarnings(withToken, { appDir: '/app' }).some((w) => w.includes('DRC_PUSH_SYSTEM_ID is empty')));
   const withList = { drc: { pushToken: 'x'.repeat(40), pushSystemIds: ['EDOCAPP'] } };
   assert.ok(!startupWarnings(withList, { appDir: '/app' }).some((w) => w.includes('DRC_PUSH_SYSTEM_ID')));
+});
+
+// The exact reply for response mode (see drcResponseXml in app.js).
+const xmlReply = (status, code, description) => '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>'
+  + '<n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style">'
+  + `<ExternalResponse></ExternalResponse><Message><Code>${code}</Code><Description>${description}</Description></Message>`
+  + `<Status>${status}</Status></n0:DcpPushServiceResponse></soap:Body></soap:Envelope>`;
+
+test('exact reply, success: the push is stored, the reply is SUCCESS with empty Code and Description', async () => {
+  const t = await startTestServer(PUSH_ENV);
+  try {
+    const r = await push(t, fixture('drc-push-send-receipt-c3.xml'));
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('content-type'), 'text/xml; charset=UTF-8');
+    assert.equal(await r.text(), xmlReply('SUCCESS', '', ''));
+    await t.svc.drcIdle();
+    assert.equal(pushes(t).length, 1);
+  } finally {
+    t.close();
+  }
+});
+
+test('exact reply, failure: when the insert throws, the push says FAILURE with a fixed, safe description', async () => {
+  const t = await startTestServer(PUSH_ENV);
+  try {
+    // Make the raw-push insert fail (the message contains words that must not reach SAP).
+    t.db.exec("CREATE TRIGGER fail_store BEFORE INSERT ON drc_pushes BEGIN SELECT RAISE(ABORT, 'SQLITE SECRET detail'); END;");
+    const r = await push(t, fixture('drc-push-send-receipt-c3.xml'));
+    assert.equal(r.status, 200, 'SAP must still get an answer');
+    const body = await r.text();
+    assert.equal(body, xmlReply('FAILURE', 'ERROR', 'The push could not be stored; please send it again'));
+    assert.ok(!body.includes('SECRET') && !body.includes('stack'), 'internal detail reached the reply');
+    assert.equal(pushes(t).length, 0);
+  } finally {
+    t.close();
+  }
+});
+
+test('exact reply, duplicate: SUCCESS, and the copy is stored with duplicate_of', async () => {
+  const t = await startTestServer(PUSH_ENV);
+  try {
+    await pushSettled(t, fixture('drc-push-send-receipt-c3.xml'));
+    const r = await push(t, fixture('drc-push-send-receipt-c3.xml'));
+    assert.equal(await r.text(), xmlReply('SUCCESS', '', ''));
+    await t.svc.drcIdle();
+    const [first, copy] = pushes(t);
+    assert.equal(copy.duplicate_of, first.id);
+  } finally {
+    t.close();
+  }
+});
+
+test('exact reply, unreadable body: FAILURE, and nothing is stored', async () => {
+  const t = await startTestServer(PUSH_ENV);
+  try {
+    const r = await fetch(`${t.base}/api/v1/drc/push`, {
+      method: 'POST', headers: { 'Content-Type': 'text/xml; charset=utf-8', Authorization: AUTH }, body: 'not xml at all',
+    });
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), xmlReply('FAILURE', 'ERROR', 'The request is not a readable SOAP message'));
+    assert.equal(pushes(t).length, 0);
+  } finally {
+    t.close();
+  }
+});
+
+test('the reply XML escapes its description and stays within 200 characters', () => {
+  const { drcResponseXml } = require('../src/app');
+  const xml = drcResponseXml({ status: 'FAILURE', code: 'ERROR', description: `<a & "b">${'x'.repeat(300)}` });
+  const long = drcResponseXml({ status: 'FAILURE', code: 'ERROR', description: 'y'.repeat(300) });
+  assert.equal(/<Description>([\s\S]*?)<\/Description>/.exec(long)[1].length, 200);
+  assert.ok(xml.includes('<Description>&lt;a &amp; &quot;b&quot;&gt;'), xml);
+  assert.ok(!/>\s+</.test(xml), 'whitespace between elements');
 });

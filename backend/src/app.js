@@ -24,24 +24,39 @@ function operationName(body) {
   return inBody ? inBody[1] : /<((?:\w+:)?[\w.-]+)/.exec(xml)?.[1] || null;
 }
 
-// The reply SAP DRC gets for every accepted push (sent in full, before anything is processed):
-const DRC_RESPONSE_XML = '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><ns0:DcpPushServiceResponse xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"/></soap:Body></soap:Envelope>';
+// The DcpPushService reply for response mode. Status is SUCCESS when the push was stored (it is
+// processed afterwards, or kept as unmatched, unknown or duplicate), FAILURE when it could not be
+// stored. On success Code and Description are empty. On failure Code is ERROR and Description a short,
+// fixed, safe sentence: never a stack trace, a database message or a secret. Child elements are not
+// namespace-qualified, and there is no whitespace between elements.
+const DRC_DESCRIPTION_MAX = 200;
+const xmlEscape = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+function drcResponseXml({ status = 'SUCCESS', code = '', description = '' } = {}) {
+  const text = String(description).slice(0, DRC_DESCRIPTION_MAX);
+  return '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>'
+    + '<n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style">'
+    + '<ExternalResponse></ExternalResponse>'
+    + `<Message><Code>${xmlEscape(code)}</Code><Description>${xmlEscape(text)}</Description></Message>`
+    + `<Status>${xmlEscape(status)}</Status>`
+    + '</n0:DcpPushServiceResponse></soap:Body></soap:Envelope>';
+}
 
 // Replies to a SAP DRC push, in the shape chosen by DRC_PUSH_REPLY:
-//   response   (default) HTTP 200, "text/xml; charset=UTF-8", the DcpPushServiceResponse above
+//   response   (default) HTTP 200, "text/xml; charset=UTF-8", DcpPushServiceResponse with Status
+//              (outcome = { status, code, description }, see drcResponseXml)
 //   soap       the reply the app sent before the envelope modes (text/xml, soapenv prefix);
 //              a non-SOAP body gets {"ok":true} as before
 //   soap-full  the same empty DcpPushServiceResponse, with the "soap-env" prefix and the
 //              full Content-Type; for when SAP's push target expects the complete envelope
 //   envelope   HTTP 200, text/xml, an empty SOAP envelope: <soap:Body/>
 //   empty      HTTP 200 with no body
-function sendDrcReply(res, body, mode) {
+function sendDrcReply(res, body, mode, outcome = { status: 'SUCCESS' }) {
   if (mode === 'empty') return res.status(200).end();
   if (mode === 'response') {
     // Set by hand so the header is exactly "text/xml; charset=UTF-8" (express would rewrite the charset).
     res.status(200);
     res.setHeader('Content-Type', 'text/xml; charset=UTF-8');
-    return res.end(DRC_RESPONSE_XML);
+    return res.end(drcResponseXml(outcome));
   }
   if (mode === 'envelope') {
     return res.status(200).type('text/xml').send('<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body/></soap:Envelope>');
@@ -134,12 +149,22 @@ function createApp({ db, config }) {
     // Matching and status changes follow the reply.
     const started = Date.now();
     let stored = null;
-    try {
-      stored = await svc.storeDrcPush({ body, contentType: req.get('content-type') || null, systemId, partnerId });
-    } catch (e) {
-      console.error('[drc push] could not store the message:', e.message);
+    // SUCCESS means the push is stored, so SAP may treat it as received. FAILURE tells SAP that
+    // it was not stored. Descriptions are fixed sentences: the error detail stays in the server log.
+    let outcome = { status: 'SUCCESS' };
+    if (!/<[A-Za-z_][^>]*>/.test(body)) {
+      outcome = { status: 'FAILURE', code: 'ERROR', description: 'The request is not a readable SOAP message' };
+      console.error('[drc push] the request body is not XML; not stored');
+    } else {
+      try {
+        stored = await svc.storeDrcPush({ body, contentType: req.get('content-type') || null, systemId, partnerId });
+      } catch (e) {
+        console.error('[drc push] could not store the message:', e.message);
+        outcome = { status: 'FAILURE', code: 'ERROR', description: 'The push could not be stored; please send it again' };
+      }
     }
-    sendDrcReply(res, body, reply);
+    summary.status = outcome.status;
+    sendDrcReply(res, body, reply, outcome);
     if (stored === null) {
       console.log(pushSummary({ ...summary, result: 'not-stored' }));
       console.log(`[access] POST /api/v1/drc/push 200 ${Date.now() - started}ms doc=- (not stored)`);
@@ -495,4 +520,4 @@ function createApp({ db, config }) {
   return { app, svc };
 }
 
-module.exports = { createApp };
+module.exports = { createApp, drcResponseXml };

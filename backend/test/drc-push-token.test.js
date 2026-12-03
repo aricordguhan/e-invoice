@@ -15,7 +15,7 @@ const PARTNER = '6b1e1f0e-2d3c-4a5b-8c9d-0e1f2a3b4c5d';
 const XML = '<soapenv:Envelope><soapenv:Body><n0:DcpPushService xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style">'
   + '<Action>SEND</Action><DocumentId>NONE</DocumentId><Content>PHg+PC94Pg==</Content></n0:DcpPushService></soapenv:Body></soapenv:Envelope>';
 // The default reply (DRC_PUSH_REPLY=response): the DcpPushServiceResponse inside the SOAP envelope.
-const RESPONSE_XML = '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><ns0:DcpPushServiceResponse xmlns:ns0="urn:sap-com:document:sap:soap:functions:mc-style"/></soap:Body></soap:Envelope>';
+const RESPONSE_XML = '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><n0:DcpPushServiceResponse xmlns:n0="urn:sap-com:document:sap:soap:functions:mc-style"><ExternalResponse></ExternalResponse><Message><Code></Code><Description></Description></Message><Status>SUCCESS</Status></n0:DcpPushServiceResponse></soap:Body></soap:Envelope>';
 
 // Runs fn while capturing console output.
 async function capture(fn) {
@@ -64,7 +64,7 @@ test('the summary line shows the action and document; with DRC_PUSH_DEBUG=1 the 
     const lines = logs.split('\n');
     assert.ok(lines.some((l) => /^\[drc push\] Content-Type=text\/xml; charset=utf-8 SOAPAction=- bytes=\d+$/.test(l)), logs);
     assert.ok(lines.some((l) => l.startsWith('[drc push] time=') && l.includes(`systemid=${SYSTEM_ID} action=SEND documentType=- documentId=NONE`)
-      && l.includes('reply=response duplicate=no')), logs);
+      && l.includes('reply=response status=SUCCESS duplicate=no')), logs);
   } finally {
     t.close();
   }
