@@ -37,8 +37,16 @@
   --overlay: rgba(0, 0, 0, .55);
   --shadow: 0 1px 2px rgba(0,0,0,.4); color-scheme: dark;
 }
-.theme-toggle { font-size: 16px; line-height: 1; padding: 5px 9px; }
+/* Theme switch: three segmented buttons (Light | Dark | System); the pressed one has aria-pressed="true". */
+.theme-buttons { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; flex: none; }
+.theme-buttons button { border: 0; background: var(--surface); color: var(--muted); padding: 4px 10px; font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.theme-buttons button + button { border-left: 1px solid var(--border); }
+.theme-buttons button:hover { color: var(--text); }
+.theme-buttons button[aria-pressed="true"] { background: var(--primary); color: var(--primary-ink); }
 .login-theme { position: fixed; top: 12px; right: 12px; }
+.company-pick { display: flex; align-items: center; gap: 8px; color: var(--muted); white-space: nowrap; }
+.user-name { color: var(--text); font-weight: 600; }
+.role-badge { color: var(--info); text-transform: lowercase; }
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
 h1, h2, h3 { margin: 0 0 .5rem; line-height: 1.2; }
@@ -61,25 +69,66 @@ input, select, textarea { font: inherit; color: var(--text); background: var(--s
 textarea { font-family: var(--mono); font-size: 12.5px; width: 100%; }
 label { display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
 
-.login { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
+.login { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 16px; }
 .login-card { width: min(360px, 100%); background: var(--surface); padding: 28px; border-radius: 12px; box-shadow: var(--shadow); display: grid; gap: 12px; }
 .brand-mark { width: 40px; height: 40px; border-radius: 10px; background: var(--primary); color: var(--primary-ink); display: grid; place-items: center; font-weight: 700; }
 .brand-mark.sm { width: 26px; height: 26px; border-radius: 7px; font-size: 12px; display: inline-grid; }
 
-.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 18px; padding: 0 16px; height: 52px; background: var(--surface); border-bottom: 1px solid var(--border); }
-.brand { font-weight: 600; display: flex; gap: 8px; align-items: center; white-space: nowrap; }
-nav { display: flex; gap: 2px; overflow-x: auto; flex: 1; }
-nav a { padding: 15px 10px; color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent; white-space: nowrap; }
-nav a.active { color: var(--text); border-bottom-color: var(--primary); }
-.user { display: flex; gap: 8px; align-items: center; color: var(--muted); white-space: nowrap; }
-main { padding: 18px 16px 40px; max-width: 1500px; margin: 0 auto; }
-@media (max-width: 860px) { .brand span:last-child, .brand { font-size: 0; } .brand .brand-mark { font-size: 12px; } #whoami { display: none; } }
+/* Shell: sidebar on the left, header + page on the right. Below 900px the sidebar becomes a top strip. */
+.shell { display: flex; align-items: stretch; min-height: 100vh; }
+.sidebar { width: 220px; flex: none; position: sticky; top: 0; height: 100vh; overflow-y: auto; background: var(--surface); border-right: 1px solid var(--border); padding: 14px 10px; display: flex; flex-direction: column; gap: 4px; }
+.sidebar-brand { font-weight: 600; display: flex; gap: 8px; align-items: center; padding: 2px 8px 12px; white-space: nowrap; }
+#nav { display: flex; flex-direction: column; gap: 2px; }
+#nav a { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 6px; color: var(--muted); text-decoration: none; white-space: nowrap; position: relative; }
+#nav a:hover { background: var(--surface-2); color: var(--text); }
+#nav a.active { background: var(--surface-2); color: var(--text); font-weight: 600; box-shadow: inset 3px 0 0 var(--primary); }
+#nav a.hidden { display: none; }
+.ico { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.nav-label { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); padding: 14px 10px 4px; }
+.shell-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; padding: 8px 16px; min-height: 52px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.user { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--muted); }
+main { padding: 18px 16px 40px; max-width: 1500px; width: 100%; margin: 0 auto; }
+@media (max-width: 899px) {
+  .shell { flex-direction: column; }
+  .sidebar { width: 100%; height: auto; position: static; border-right: 0; border-bottom: 1px solid var(--border); padding: 8px 10px; }
+  .sidebar-brand, .nav-label { display: none; }
+  #nav { flex-direction: row; overflow-x: auto; }
+  #nav a { flex: none; }
+  #nav a.active { box-shadow: inset 0 -2px 0 var(--primary); }
+}
 
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; box-shadow: var(--shadow); }
 .grid { display: grid; gap: 14px; }
-.grid.cols-2 { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+.grid.cols-2 { grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); }
 .page-head { display: flex; justify-content: space-between; align-items: end; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
 
+/* Dashboard metric cards: 4 columns on desktop, 2 on tablet, 1 on mobile. Colours are CSS variables only. */
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+@media (max-width: 899px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 559px) { .metrics { grid-template-columns: minmax(0, 1fr); } }
+.metric { background: var(--surface); border: 1px solid var(--border); border-top: 3px solid var(--border); border-radius: var(--radius); padding: 12px 14px; box-shadow: var(--shadow); cursor: pointer; min-width: 0; }
+.metric.ok { border-top-color: var(--ok); }
+.metric.bad { border-top-color: var(--danger); }
+.metric.warn { border-top-color: var(--warn); }
+.metric-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin-bottom: 6px; }
+.metric-value { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+/* Period panel: stacked share bar (plain divs, widths in %) and a legend. */
+.period { margin-bottom: 14px; }
+.period-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 10px; }
+.period-head h2 { margin: 0; }
+.period-bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--surface-2); border: 1px solid var(--border); }
+.period-bar.empty { background: var(--border); }
+.period-bar span { display: block; height: 100%; }
+.period-legend { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.period-legend li { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.period-legend strong { color: var(--text); }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.seg-ok { background: var(--ok); }
+.seg-prog { background: var(--info); }
+.seg-ready { background: var(--primary); }
+.seg-bad { background: var(--danger); }
+.seg-warn { background: var(--warn); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; margin-bottom: 14px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; cursor: pointer; text-align: left; font: inherit; color: inherit; }
 .tile .n { font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; }

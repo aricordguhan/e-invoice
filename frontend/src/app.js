@@ -3,34 +3,31 @@
 // ---- helpers ----------------------------------------------------------------
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
-// ---- theme: light, dark, or follow the system (default) -----------------------
+// ---- theme: Light | Dark | System (default) ----------------------------------
+// Key "edoc.theme" holds "light", "dark" or "system". The old key "edoc-theme" is read as a fallback.
+// "system" removes data-theme, so the CSS media query follows the OS and updates live.
 // The saved choice is applied early by the inline script in index.html.
-const THEME_KEY = 'edoc-theme';
-const systemDark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-function savedTheme() {
-  try { const t = localStorage.getItem(THEME_KEY); return t === 'light' || t === 'dark' ? t : null; } catch { return null; }
+const THEME_KEY = 'edoc.theme';
+const savedTheme = () => {
+  try {
+    const t = localStorage.getItem(THEME_KEY) || localStorage.getItem('edoc-theme');
+    return t === 'light' || t === 'dark' ? t : 'system';
+  } catch { return 'system'; }
+};
+function applyTheme(mode) {
+  if (mode === 'light' || mode === 'dark') document.documentElement.setAttribute('data-theme', mode);
+  else document.documentElement.removeAttribute('data-theme');
+  $$('[data-theme-set]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.themeSet === mode)));
 }
-function currentTheme() {
-  return document.documentElement.getAttribute('data-theme') || (systemDark && systemDark.matches ? 'dark' : 'light');
+function setTheme(mode) {
+  try { localStorage.setItem(THEME_KEY, mode); } catch { /* storage blocked: applies until reload */ }
+  applyTheme(mode);
 }
-function paintThemeButtons() {
-  const dark = currentTheme() === 'dark';
-  document.querySelectorAll('[data-theme-toggle]').forEach((b) => {
-    b.textContent = dark ? '☀' : '☾';                       // sun: switch to light; moon: switch to dark
-    b.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode');
-    b.title = b.getAttribute('aria-label');
-  });
-}
-function toggleTheme() {
-  const next = currentTheme() === 'dark' ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', next);
-  try { localStorage.setItem(THEME_KEY, next); } catch { /* storage blocked: applies until reload */ }
-  paintThemeButtons();
-}
-document.addEventListener('click', (e) => { if (e.target.closest('[data-theme-toggle]')) toggleTheme(); });
-// When no choice is saved, follow the system if it changes.
-if (systemDark && systemDark.addEventListener) systemDark.addEventListener('change', () => { if (!savedTheme()) paintThemeButtons(); });
-paintThemeButtons();
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-theme-set]');
+  if (b) setTheme(b.dataset.themeSet);
+});
+applyTheme(savedTheme());
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const money = (n, cur = '') => `${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${cur ? ` ${esc(cur)}` : ''}`;
@@ -105,7 +102,8 @@ window.addEventListener('hashchange', () => route());
 async function start() {
   $('#login').classList.add('hidden');
   $('#shell').classList.remove('hidden');
-  $('#whoami').textContent = `${state.user.username} (${state.user.role})`;
+  $('#whoami').textContent = state.user.username;
+  $('#userRoleBadge').textContent = state.user.role;
   $$('#nav a[data-role]').forEach((a) => a.classList.toggle('hidden', !can(a.dataset.role)));
   const [c, s] = await Promise.all([api('/api/countries'), api('/api/source-systems')]);
   state.packs = c.packs;
@@ -126,10 +124,52 @@ function route() {
 async function viewDashboard() {
   const d = await api('/api/dashboard');
   freshMain();
-  const total = Object.values(d.byStatus).reduce((a, b) => a + b, 0);
-  const inProgress = d.byStatus.READY + d.byStatus.SUBMITTED + (d.byStatus.QUEUED || 0);
-  const attention = d.byStatus.VALIDATION_FAILED + d.byStatus.REJECTED + d.byStatus.ERROR;
-  const vatTotal = d.byCountry.reduce((sum, c) => sum + (c.tax_reported || 0), 0);
+  // Metric cards. Status names come from backend/src/service.js (STATUSES).
+  const n = (k) => Number(d.byStatus[k] || 0);
+  const total = Object.values(d.byStatus).reduce((a, x) => a + Number(x || 0), 0);
+  const decided = n('ACCEPTED') + n('REJECTED');
+  const acceptedRate = decided ? `${((n('ACCEPTED') / decided) * 100).toFixed(1)}%` : '—';
+  // TODO: VAT TOTAL (AED) is "—". /api/dashboard only has accepted tax per country (mixed currencies),
+  // so no AED sum can be made from it. Needs a per-document tax sum in AED from the backend.
+  const vatTotal = null;
+  const aed = new Intl.NumberFormat('en-AE', { style: 'currency', currency: 'AED' });
+  const fmtAed = (v) => (v == null ? '—' : aed.format(v));
+  const cards = [
+    { label: 'DOCUMENTS', value: total.toLocaleString('en-AE'), tone: '' },
+    { label: 'READY', value: n('READY').toLocaleString('en-AE'), tone: '', s: 'READY' },
+    // QUEUED = handed to the transmitter, not yet answered: counted with SUBMITTED.
+    { label: 'SUBMITTED', value: (n('SUBMITTED') + n('QUEUED')).toLocaleString('en-AE'), tone: '', s: 'SUBMITTED' },
+    { label: 'ACCEPTED', value: n('ACCEPTED').toLocaleString('en-AE'), tone: 'ok', s: 'ACCEPTED' },
+    { label: 'REJECTED', value: n('REJECTED').toLocaleString('en-AE'), tone: 'bad', s: 'REJECTED' },
+    // ERROR (transmission) + VALIDATION_FAILED.
+    { label: 'NEEDS ATTENTION', value: (n('ERROR') + n('VALIDATION_FAILED')).toLocaleString('en-AE'), tone: 'warn' },
+    { label: 'ACCEPTED RATE', value: acceptedRate, tone: '' },
+    { label: 'VAT TOTAL (AED)', value: fmtAed(vatTotal), tone: '' },
+  ];
+
+  // Period panel: this month, how many documents are processed, and the share per outcome.
+  // TODO: the counts are all-time. /api/dashboard has no date filter, so the bar is not limited to the current month.
+  const periodName = new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' });
+  const periodSegs = [
+    { label: 'Accepted', count: n('ACCEPTED'), cls: 'ok' },
+    { label: 'Submitted', count: n('SUBMITTED') + n('QUEUED'), cls: 'prog' },
+    { label: 'Ready', count: n('READY'), cls: 'ready' },
+    { label: 'Rejected', count: n('REJECTED'), cls: 'bad' },
+    { label: 'Needs attention', count: n('ERROR') + n('VALIDATION_FAILED'), cls: 'warn' },
+  ];
+  const inPeriod = periodSegs.reduce((a, s) => a + s.count, 0);
+  const processed = n('ACCEPTED') + n('REJECTED'); // documents with an authority verdict
+  const periodPanel = `
+    <div class="card period">
+      <div class="period-head"><h2>Period · ${esc(periodName)}</h2>
+        <span class="muted">${processed.toLocaleString('en-AE')} of ${inPeriod.toLocaleString('en-AE')} documents processed</span></div>
+      <div class="period-bar${inPeriod ? '' : ' empty'}" role="img" aria-label="${esc(periodSegs.map((s) => `${s.label} ${s.count}`).join(', '))}">
+        ${inPeriod ? periodSegs.filter((s) => s.count).map((s) => `<span class="seg-${s.cls}" style="width:${((s.count / inPeriod) * 100).toFixed(2)}%" title="${esc(s.label)}: ${s.count}"></span>`).join('') : ''}
+      </div>
+      ${inPeriod
+        ? `<ul class="period-legend">${periodSegs.map((s) => `<li><span class="dot seg-${s.cls}"></span>${esc(s.label)} <strong>${s.count.toLocaleString('en-AE')}</strong></li>`).join('')}</ul>`
+        : '<p class="muted">No documents in this period</p>'}
+    </div>`;
   const days = d.daily;
   const max = Math.max(1, ...days.map((x) => x.ingested));
   const chart = days.length
@@ -150,14 +190,11 @@ async function viewDashboard() {
   $('#main').innerHTML = `
     <div class="page-head"><div><h1>Compliance overview</h1><p class="muted">External documents from all source systems and countries</p></div>
       <a class="btn primary" href="#cockpit">Open cockpit</a></div>
-    <div class="tiles" id="dashboardTiles">
-      <div class="tile"><div class="n">${total}</div><div class="l">Total</div></div>
-      <div class="tile" data-s="ACCEPTED"><div class="n">${d.byStatus.ACCEPTED}</div><div class="l">Accepted</div></div>
-      <div class="tile" data-s="SUBMITTED"><div class="n">${inProgress}</div><div class="l">In Progress</div></div>
-      <div class="tile" data-s="VALIDATION_FAILED"><div class="n">${attention}</div><div class="l">Needs Attention</div></div>
-      <div class="tile"><div class="n">${total ? Math.round((d.byStatus.ACCEPTED / total) * 100) : 0}%</div><div class="l">Acceptance Rate</div></div>
-      <div class="tile"><div class="n">${money(vatTotal)}</div><div class="l">VAT Total (AED)</div></div>
+    <div class="metrics" id="dashboardTiles">
+      ${cards.map((c) => `<div class="metric${c.tone ? ` ${c.tone}` : ''}"${c.s ? ` data-s="${c.s}"` : ''}>
+        <div class="metric-label">${esc(c.label)}</div><div class="metric-value">${esc(c.value)}</div></div>`).join('')}
     </div>
+    ${periodPanel}
     <div class="grid cols-2">
       <div class="card chart"><h2>Created per period</h2><p class="muted">Light bars: ingested. Dark bars: accepted.</p>${chart}</div>
       <div class="card"><h2>By source system</h2>
@@ -174,9 +211,9 @@ async function viewDashboard() {
         </tbody></table></div></div>
     </div>`;
   $('#dashboardTiles').addEventListener('click', (e) => {
-    const tile = e.target.closest('.tile');
-    if (!tile) return;
-    const s = tile.dataset.s;
+    const card = e.target.closest('.metric');
+    if (!card) return;
+    const s = card.dataset.s;
     location.hash = s ? `cockpit?status=${s}` : 'cockpit';
   });
   $('#main').addEventListener('click', (e) => {
@@ -193,7 +230,7 @@ async function viewDashboard() {
 // documents SAP delivered to us (not ours to submit).
 async function loadDrcCards() {
   const [unmatched, incoming] = await Promise.all([api('/api/drc/unmatched'), api('/api/incoming')]);
-  if (state.view !== 'dashboard' || !$('#main')) return;
+  if (!['dashboard', 'drc'].includes(state.view) || !$('#main')) return;
   $('#main').insertAdjacentHTML('beforeend', `
     <div class="grid cols-2" id="drcCards">
       <div class="card"><h3>Unmatched SAP DRC pushes</h3>
@@ -805,7 +842,7 @@ async function viewAdmin() {
   $('#main').innerHTML = `
     <div class="page-head"><div><h1>Administration</h1></div></div>
     <div class="grid">
-      <div class="card"><h2>Source systems</h2>
+      <div class="card" id="erpSection"><h2>Source systems</h2>
         <p class="muted">Each ERP or system that sends documents. Auto-submit sends valid documents to the authority without manual release.
           Keys marked <em>managed by .env</em> are set in the server's .env file and can only be changed there.</p>
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>ERP</th><th>Auto-submit</th><th>Active</th><th>API key</th><th>Key changed</th><th></th></tr></thead><tbody>
@@ -828,7 +865,7 @@ async function viewAdmin() {
         </form>
         <div id="keyOut"></div>
       </div>
-      <div class="card"><h2>Users</h2>
+      <div class="card" id="usersSection"><h2>Users</h2>
         <p class="muted">Passwords are at least 12 characters and stored only as salted hashes. You cannot change or delete your own account here, and the last active admin cannot be removed or demoted. Every change is recorded in the audit trail.</p>
         <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Active</th><th>Created</th><th>Last sign-in</th><th></th></tr></thead><tbody>
         ${users.map((u) => `<tr><td class="mono">${esc(u.username)}${u.username === state.user?.username ? ' <span class="muted">(you)</span>' : ''}</td>
@@ -851,6 +888,10 @@ async function viewAdmin() {
         <p class="muted">A password reset, a change of role, or a deactivation signs that user out at once.</p>
       </div>
     </div>`;
+
+  // Users and ERP systems in the sidebar both open this page at their section.
+  const section = { users: 'usersSection', erp: 'erpSection' }[state.view];
+  if (section) document.getElementById(section)?.scrollIntoView({ block: 'start' });
 
   const showKey = (r) => {
     $('#keyOut').innerHTML = `<p style="margin-top:10px"><strong>API key for ${esc(r.id)}</strong> (shown once — store it in the source system now):<br><code class="mono">${esc(r.apiKey)}</code></p>`;
@@ -920,7 +961,40 @@ function freshMain() {
   return next;
 }
 
-const VIEWS = { dashboard: viewDashboard, cockpit: viewCockpit, upload: viewUpload, audit: viewAudit, rules: viewRules, admin: viewAdmin };
+// Companies: no backend data yet.
+// TODO: replace with a real companies list once an API exists.
+function viewCompanies() {
+  freshMain();
+  $('#main').innerHTML = `
+    <div class="page-head"><div><h1>Companies</h1><p class="muted">Legal entities and their compliance settings</p></div></div>
+    <div class="card"><p class="muted">Coming soon</p></div>`;
+  return Promise.resolve();
+}
+
+// SAP DRC page: the same DRC cards the dashboard shows (loadDrcCards).
+async function viewDrc() {
+  freshMain();
+  $('#main').innerHTML = `
+    <div class="page-head"><div><h1>SAP DRC</h1><p class="muted">Pushes that matched no document, and incoming documents delivered to us</p></div></div>`;
+  await loadDrcCards();
+}
+
+const VIEWS = {
+  dashboard: viewDashboard, cockpit: viewCockpit, upload: viewUpload, audit: viewAudit, rules: viewRules,
+  companies: viewCompanies, drc: viewDrc,
+  // Users and ERP systems are sections of the administration page.
+  admin: viewAdmin, users: viewAdmin, erp: viewAdmin,
+};
 
 // ---- boot -------------------------------------------------------------------
+// Company choice: saved in localStorage "edoc.company". Only "all" exists until a companies API is added.
+const COMPANY_KEY = 'edoc.company';
+{
+  const sel = $('#companyDropdown');
+  let saved = 'all';
+  try { saved = localStorage.getItem(COMPANY_KEY) || 'all'; } catch { /* storage blocked: default */ }
+  sel.value = [...sel.options].some((o) => o.value === saved) ? saved : 'all';
+  sel.addEventListener('change', () => { try { localStorage.setItem(COMPANY_KEY, sel.value); } catch { /* not saved */ } });
+}
+
 api('/api/me').then((u) => { state.user = u; start(); }).catch(() => showLogin());
