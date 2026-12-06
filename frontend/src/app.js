@@ -127,37 +127,39 @@ async function viewDashboard() {
   const d = await api('/api/dashboard');
   freshMain();
   const total = Object.values(d.byStatus).reduce((a, b) => a + b, 0);
+  const inProgress = d.byStatus.READY + d.byStatus.SUBMITTED + (d.byStatus.QUEUED || 0);
   const attention = d.byStatus.VALIDATION_FAILED + d.byStatus.REJECTED + d.byStatus.ERROR;
+  const vatTotal = d.byCountry.reduce((sum, c) => sum + (c.tax_reported || 0), 0);
   const days = d.daily;
   const max = Math.max(1, ...days.map((x) => x.ingested));
-  const bw = days.length ? 100 / days.length : 100;
   const chart = days.length
-    ? `<svg viewBox="0 0 100 60" preserveAspectRatio="none" role="img" aria-label="Documents ingested and accepted per day">
-        ${days.map((x, i) => `<rect class="in" x="${i * bw + bw * 0.15}" width="${bw * 0.7}" y="${50 - (x.ingested / max) * 48}" height="${(x.ingested / max) * 48}"><title>${esc(x.day)}: ${x.ingested} ingested</title></rect>
-          <rect class="ac" x="${i * bw + bw * 0.3}" width="${bw * 0.4}" y="${50 - (x.accepted / max) * 48}" height="${(x.accepted / max) * 48}"><title>${esc(x.day)}: ${x.accepted} accepted</title></rect>
-          <text x="${i * bw + bw / 2}" y="58" text-anchor="middle">${esc(x.day.slice(5))}</text>`).join('')}
+    ? `<svg viewBox="0 0 500 150" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Documents ingested and accepted per day">
+        <line x1="25" y1="110" x2="480" y2="110" stroke="var(--border)" stroke-width="1" />
+        ${days.map((x, i) => {
+          const bw = 450 / days.length;
+          const xPos = 30 + i * bw;
+          const inH = Math.min(100, (x.ingested / max) * 100);
+          const acH = Math.min(100, (x.accepted / max) * 100);
+          return `<rect class="in" x="${xPos + bw * 0.05}" width="${bw * 0.4}" y="${110 - inH}" height="${inH}"><title>${esc(x.day)}: ${x.ingested} ingested</title></rect>
+            <rect class="ac" x="${xPos + bw * 0.5}" width="${bw * 0.4}" y="${110 - acH}" height="${acH}"><title>${esc(x.day)}: ${x.accepted} accepted</title></rect>
+            <text x="${xPos + bw / 2}" y="128" text-anchor="middle">${esc(x.day.slice(5))}</text>`;
+        }).join('')}
       </svg>`
     : '<p class="muted">No documents yet.</p>';
 
   $('#main').innerHTML = `
     <div class="page-head"><div><h1>Compliance overview</h1><p class="muted">External documents from all source systems and countries</p></div>
       <a class="btn primary" href="#cockpit">Open cockpit</a></div>
-    <div class="tiles">
-      <div class="tile"><div class="n">${total}</div><div class="l">Total documents</div></div>
-      <div class="tile" data-s="ACCEPTED"><div class="n">${d.byStatus.ACCEPTED}</div><div class="l">Accepted by authority</div></div>
-      <div class="tile" data-s="SUBMITTED"><div class="n">${d.byStatus.QUEUED + d.byStatus.SUBMITTED + d.byStatus.READY}</div><div class="l">In progress</div></div>
-      <div class="tile" data-s="REJECTED"><div class="n">${attention}</div><div class="l">Needs attention</div></div>
-      <div class="tile"><div class="n">${total ? Math.round((d.byStatus.ACCEPTED / total) * 100) : 0}%</div><div class="l">Acceptance rate</div></div>
+    <div class="tiles" id="dashboardTiles">
+      <div class="tile"><div class="n">${total}</div><div class="l">Total</div></div>
+      <div class="tile" data-s="ACCEPTED"><div class="n">${d.byStatus.ACCEPTED}</div><div class="l">Accepted</div></div>
+      <div class="tile" data-s="SUBMITTED"><div class="n">${inProgress}</div><div class="l">In Progress</div></div>
+      <div class="tile" data-s="VALIDATION_FAILED"><div class="n">${attention}</div><div class="l">Needs Attention</div></div>
+      <div class="tile"><div class="n">${total ? Math.round((d.byStatus.ACCEPTED / total) * 100) : 0}%</div><div class="l">Acceptance Rate</div></div>
+      <div class="tile"><div class="n">${money(vatTotal)}</div><div class="l">VAT Total (AED)</div></div>
     </div>
     <div class="grid cols-2">
-      <div class="card"><h2>By country</h2>
-        <div class="table-wrap"><table><thead><tr><th>Country</th><th class="num">Total</th><th>Outcome</th><th class="num">Tax reported</th></tr></thead><tbody>
-        ${d.byCountry.map((c) => `<tr class="clickable" data-country="${esc(c.country)}"><td>${esc(packName(c.country))}</td><td class="num">${c.total}</td>
-          <td><div class="bar" title="${c.accepted} accepted, ${c.in_progress} in progress, ${c.failed} failed">
-            <span class="ok" style="width:${(c.accepted / c.total) * 100}%"></span><span class="prog" style="width:${(c.in_progress / c.total) * 100}%"></span><span class="bad" style="width:${(c.failed / c.total) * 100}%"></span></div></td>
-          <td class="num">${money(c.tax_reported)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No data</td></tr>'}
-        </tbody></table></div></div>
-      <div class="card chart"><h2>Last 14 days</h2><p class="muted">Light bars: ingested. Dark bars: accepted.</p>${chart}</div>
+      <div class="card chart"><h2>Created per period</h2><p class="muted">Light bars: ingested. Dark bars: accepted.</p>${chart}</div>
       <div class="card"><h2>By source system</h2>
         <div class="table-wrap"><table><thead><tr><th>Source</th><th class="num">Total</th><th class="num">Accepted</th><th class="num">Failed</th></tr></thead><tbody>
         ${d.bySource.map((s) => `<tr class="clickable" data-source="${esc(s.source_system)}"><td>${esc(s.source_system)}</td><td class="num">${s.total}</td><td class="num">${s.accepted}</td><td class="num">${s.failed}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No data</td></tr>'}
@@ -171,6 +173,12 @@ async function viewDashboard() {
         ${d.recentBatches.map((b) => `<tr class="clickable" data-batch="${esc(b.id)}"><td class="mono">${esc(b.id)}</td><td>${esc(b.source_system)}</td><td>${esc(b.file_name || '')}</td><td>${esc(b.format)}</td><td class="num">${b.total}</td><td class="num">${b.accepted}</td><td class="num">${b.failed}</td><td>${esc(b.actor)}</td><td>${dt(b.created_at)}</td></tr>`).join('') || '<tr><td colspan="9" class="muted">No batches</td></tr>'}
         </tbody></table></div></div>
     </div>`;
+  $('#dashboardTiles').addEventListener('click', (e) => {
+    const tile = e.target.closest('.tile');
+    if (!tile) return;
+    const s = tile.dataset.s;
+    location.hash = s ? `cockpit?status=${s}` : 'cockpit';
+  });
   $('#main').addEventListener('click', (e) => {
     const tr = e.target.closest('tr.clickable');
     if (!tr) return;
@@ -624,7 +632,12 @@ async function viewUpload() {
         ${can('operator') ? `
         <div class="grid">
           <label>Source system<select id="upSource">${srcOpts}</select></label>
+          <button type="button" class="btn primary" id="selectFileBtn">Select File</button>
           <div class="dropzone" id="drop">Drop a .json, .csv, .xml or .xlsx file here, or <label style="display:inline;color:var(--primary);cursor:pointer">browse<input type="file" id="upFile" accept=".json,.csv,.xml,.xlsx,application/json,text/csv,application/xml,text/xml,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden></label></div>
+          <div id="fileStateBox" class="hidden" style="display:flex; align-items:center; justify-content:space-between; gap:12px; background:var(--surface-2); padding:10px 14px; border:1px solid var(--border); border-radius:var(--radius);">
+            <span class="muted" id="selectedFileInfo">No file selected</span>
+            <button type="button" class="btn primary hidden" id="finalSubBtn">Final Submission</button>
+          </div>
           <p class="muted">Excel: use the <a href="/samples/invoices-template.xlsx" download>invoices-template.xlsx</a> layout (one row per invoice line; rows with the same document number form one invoice). Save as .xlsx; macro files (.xlsm) and old .xls files are rejected. The file is checked completely before anything is imported.</p>
           <p class="muted">XML files must be UBL 2.1 (Peppol BIS 3.0, PINT AE, ZATCA): one Invoice, CreditNote or DebitNote, or a wrapper element holding several. The country is taken from the seller's address.</p>
           <p class="muted">Samples: <a href="/samples/invoices.json" download>invoices.json</a> (all countries and outcomes) · <a href="/samples/invoices.csv" download>invoices.csv</a> (one row per line) · <a href="/samples/invoices.xml" download>invoices.xml</a> (UBL: UAE and Germany)</p>
@@ -716,10 +729,30 @@ curl ${esc(location.origin)}/api/v1/documents/&lt;id&gt; -H "X-API-Key: &lt;key&
       renderBatch(r);
     } catch (e) { $('#upResult').innerHTML = `<p class="error-text">${esc(e.message)}</p>`; }
   };
-  $('#upFile').addEventListener('change', (e) => handle(e.target.files[0]));
+  // File chosen in the UI, held until the user clicks "Final Submission".
+  let pendingUploadFile = null;
+  const setPendingFile = (file) => {
+    if (!file) return;
+    pendingUploadFile = file;
+    $('#selectedFileInfo').textContent = `Selected file: ${file.name}`;
+    $('#fileStateBox').classList.remove('hidden');
+    $('#finalSubBtn').classList.remove('hidden');
+  };
+  $('#selectFileBtn')?.addEventListener('click', () => $('#upFile').click());
+  $('#upFile')?.addEventListener('change', (e) => {
+    setPendingFile(e.target.files[0]);
+    e.target.value = ''; // allow picking the same file again
+  });
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); handle(e.dataTransfer.files[0]); });
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    setPendingFile(e.dataTransfer.files[0]);
+  });
+  $('#finalSubBtn')?.addEventListener('click', () => {
+    if (pendingUploadFile) handle(pendingUploadFile);
+  });
 }
 
 // ---- audit trail ------------------------------------------------------------
