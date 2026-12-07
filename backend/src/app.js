@@ -119,8 +119,37 @@ function createApp({ db, config }) {
   // answered. GET/HEAD with "X-CSRF-Token: fetch" is the S/4-style handshake: 200 without auth.
   // Registered before the JSON/XML parsers so the body is kept exactly as sent.
   const drcPushBody = express.text({ type: () => true, limit: config.drc.pushMaxBody || '5mb' });
+  // Push log (drc_push_log): one row per request, accepted or not, written once the reply has
+  // gone out (res 'finish'), so it never delays or changes what SAP gets. The handler and the
+  // body-error handler fill res.locals.drcPushLog with fixed facts only: never the body, the
+  // headers, the credentials or the URL token. A failed insert is a warning, nothing more.
+  const drcPushLogStart = (req, res, next) => {
+    const started = Date.now();
+    const entry = {
+      at: new Date(started).toISOString(),
+      method: req.method,
+      pathKind: req.params.token !== undefined ? 'token' : req.get('authorization') ? 'basic' : 'none',
+      systemId: req.get('systemid') || null,
+    };
+    res.locals.drcPushLog = entry;
+    res.on('finish', () => {
+      try {
+        entry.httpStatus = res.statusCode;
+        entry.durationMs = Date.now() - started;
+        if (!entry.reason && res.statusCode >= 500) entry.reason = 'internal error';
+        const declared = Number(req.get('content-length'));
+        entry.bytes = req.get('content-length') && Number.isFinite(declared) ? declared
+          : typeof req.body === 'string' ? Buffer.byteLength(req.body, 'utf8') : null;
+        svc.logPushAttempt(entry).catch((e) => console.warn(`[drc push-log] could not write the log row: ${e.message}`));
+      } catch (e) {
+        console.warn(`[drc push-log] could not write the log row: ${e.message}`);
+      }
+    });
+    next();
+  };
   let pushUnconfiguredWarned = false;
   const drcPush = async (req, res) => {
+    const pushLog = res.locals.drcPushLog || {};
     const { pushUser, pushPassword, pushToken, pushSystemIds } = config.drc || {};
     const handshake = ['GET', 'HEAD'].includes(req.method) && String(req.get('x-csrf-token') || '').toLowerCase() === 'fetch';
     const basic = checkPushAuth(req.get('authorization'), pushUser, pushPassword);
@@ -134,6 +163,7 @@ function createApp({ db, config }) {
       : result === 401 ? (token && !token.ok ? token.reason : basic.reason) : null;
     logPushIn(console.log, req, { info: basic.info, result, reason, debug: config.drc.pushDebug });
 
+    pushLog.reason = handshake ? 'handshake' : result === 503 ? 'push not configured' : result === 401 ? 'bad credentials' : null;
     if (handshake) return res.set('x-csrf-token', 'dummy').status(200).end();
     if (result === 503) {
       // One warning per process: a broken deployment should not flood the log.
@@ -145,10 +175,12 @@ function createApp({ db, config }) {
     }
     if (result === 401) { res.set('WWW-Authenticate', 'Basic realm="drc-push"'); return res.status(401).json({ error: 'Unauthorized' }); }
     console.log(`[drc push-in]   accepted by: ${basic.ok ? 'basic auth' : 'token'}`);
+    pushLog.pathKind = basic.ok ? 'basic' : 'token';
     const body = typeof req.body === 'string' ? req.body : '';
-    if (req.method !== 'POST') return res.status(200).end();
+    if (req.method !== 'POST') { pushLog.reason = 'no content (not a POST)'; return res.status(200).end(); }
     // Read here for the log and the reply; the store and processing use the same body.
     const info = readPush(body);
+    Object.assign(pushLog, { kind: info.kind || null, action: info.action || null, documentId: info.documentId || null });
     const systemId = req.get('systemid') || null;
     const partnerId = req.get('partnerid') || null;
     const reply = config.drc.pushReply;
@@ -177,6 +209,11 @@ function createApp({ db, config }) {
     }
     summary.status = outcome.status;
     if (stored !== null && stored.duplicateOf !== null) outcome = { ...outcome, duplicate: true };
+    pushLog.replyStatus = outcome.status;
+    pushLog.pushId = stored?.id ?? null;
+    pushLog.reason = stored === null
+      ? (/<[A-Za-z_][^>]*>/.test(body) ? 'could not be stored' : 'not a readable SOAP message')
+      : stored.duplicateOf !== null ? 'duplicate' : 'stored';
     sendDrcReply(res, body, reply, outcome);
     if (stored === null) {
       console.log(pushSummary({ ...summary, result: 'not-stored' }));
@@ -203,12 +240,13 @@ function createApp({ db, config }) {
   };
   // Express 4 does not catch a rejected async handler: errors go to next() so the request is answered.
   const drcPushRoute = (req, res, next) => drcPush(req, res).catch(next);
-  app.all('/api/v1/drc/push', drcPushBody, drcPushRoute);
-  app.all('/api/v1/drc/push/:token', drcPushBody, drcPushRoute);
+  app.all('/api/v1/drc/push', drcPushLogStart, drcPushBody, drcPushRoute);
+  app.all('/api/v1/drc/push/:token', drcPushLogStart, drcPushBody, drcPushRoute);
   // A body the parser rejects (too large, broken encoding) is a 400, never a 500.
   app.use('/api/v1/drc/push', (err, req, res, next) => {
     if (!err) return next();
     const tooLarge = err.type === 'entity.too.large' || err.status === 413;
+    if (res.locals.drcPushLog && !res.headersSent) res.locals.drcPushLog.reason = tooLarge ? 'body too large' : 'body could not be read';
     console.warn(`[drc push-in] rejected ${req.method} ${req.originalUrl?.replace(/^(\/api\/v1\/drc\/push)\/[^?]*/, '$1/<redacted>')}: ${tooLarge ? 'body too large' : err.message}`);
     res.status(400).json({ error: tooLarge ? 'The push body is larger than DRC_PUSH_MAX_BODY' : 'The push body could not be read' });
   });
@@ -440,6 +478,12 @@ function createApp({ db, config }) {
     const f = await svc.drcPushFile(Number(req.params.id));
     res.set('Content-Disposition', `attachment; filename="${f.fileName}"`).type('application/xml').send(f.xml);
   }));
+  // Every request to the push endpoint (accepted, refused or failed), newest first. Admin only.
+  // ?result=success|failed|all, ?kind=TDD_RECEIPT…, ?limit= (at most 500).
+  app.get('/api/drc/push-log', admin, wrap(async (req) => (await svc.pushLog(req.query))
+    .map((r) => ({ ...r, view: r.push_id ? `/api/drc/pushes/${r.push_id}/view` : null }))));
+  // Counts only (no row detail), for every signed-in user.
+  app.get('/api/drc/push-log/summary', viewer, wrap(() => svc.pushLogSummary()));
   // Pushes that did not match any of our documents, and the incoming documents SAP DRC delivered to us.
   app.get('/api/drc/unmatched', viewer, wrap(async () => (await svc.unmatchedPushes()).map((p) => ({ ...p, view: `/api/drc/pushes/${p.id}/view`, download: `/api/drc/pushes/${p.id}/download` }))));
   app.get('/api/incoming', viewer, wrap(async () => (await svc.listIncoming()).map((i) => ({

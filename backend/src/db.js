@@ -144,6 +144,28 @@ CREATE TABLE IF NOT EXISTS drc_response_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_response_doc ON drc_response_attempts(document_id);
 
+-- One row per request to the SAP DRC push endpoint, accepted or not (written after the reply).
+-- Never holds the body, headers, credentials or the URL token.
+-- path_kind: token (the /:token path), basic (an Authorization header was sent), none (neither).
+-- reply_status: SUCCESS / FAILURE for a POST that passed authentication, else NULL.
+CREATE TABLE IF NOT EXISTS drc_push_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  method TEXT NOT NULL,
+  path_kind TEXT NOT NULL,
+  http_status INTEGER NOT NULL,
+  reply_status TEXT,
+  reason TEXT,
+  kind TEXT,
+  action TEXT,
+  document_id TEXT,
+  push_id INTEGER,
+  system_id TEXT,
+  bytes INTEGER,
+  duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_push_log_at ON drc_push_log(at);
+
 -- The audit trail is append-only.
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
@@ -283,6 +305,23 @@ const MYSQL_TABLES = [
     action VARCHAR(80),
     error LONGTEXT,
     KEY idx_response_doc (document_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  `CREATE TABLE IF NOT EXISTS drc_push_log (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    at VARCHAR(40) NOT NULL,
+    method VARCHAR(16) NOT NULL,
+    path_kind VARCHAR(8) NOT NULL,
+    http_status INT NOT NULL,
+    reply_status VARCHAR(16),
+    reason VARCHAR(80),
+    kind VARCHAR(40),
+    action VARCHAR(80),
+    document_id VARCHAR(255),
+    push_id BIGINT NULL,
+    system_id VARCHAR(255),
+    bytes BIGINT,
+    duration_ms INT,
+    KEY idx_push_log_at (at)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 ];
 const MYSQL_TRIGGERS = {
