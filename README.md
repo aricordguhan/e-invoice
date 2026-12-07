@@ -368,6 +368,14 @@ SOAP 1.1 envelope with the `soap-env` prefix), `envelope` (an empty `<soap:Body/
 and `empty` (HTTP 200, no body). If SAP still shows "Failed to push" for CREATE
 pushes, try the other modes in that order.
 
+The `response` reply follows SAP's own contract, the `DCPPUSHSERVICE` WSDL of an SAP ECC system
+(`backend/test/fixtures/dcppushservice.wsdl`, host name removed): a SOAP 1.1 envelope with
+`DcpPushServiceResponse` holding, unqualified and in this order, `ExternalResponse`, `Message`
+(`Code`, `Description`) and `Status`. All three are required by the WSDL, so the empty
+`DcpPushServiceResponse` of the `soap` and `soap-full` modes does **not** match it: keep
+`DRC_PUSH_REPLY=response`. `backend/test/push-contract.test.js` checks the reply against the WSDL,
+and `backend/test/c5-reply.test.js` pins the exact reply to a C5 receipt.
+
 `DRC_PUSH_DEBUG=1` also logs every request header (secrets redacted) and the first
 2000 characters of each body. Bodies are business data (SAP's `Content` is base64),
 so keep the log private. Leave it off in normal operation.

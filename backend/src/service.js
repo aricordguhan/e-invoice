@@ -1000,25 +1000,34 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
 
   // Counts for the last 24 hours and 7 days, the last success and failure, and the last C5 receipt.
   async function pushLogSummary() {
-    const window = async (ms) => {
+    const window = async (ms, kind = null) => {
       const since = new Date(Date.now() - ms).toISOString();
+      const kindFilter = kind ? ' AND kind = ?' : '';
+      const args = kind ? [since, kind] : [since];
       const c = await db.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN ${PUSH_LOG_OK} THEN 1 ELSE 0 END) AS success
-          FROM drc_push_log WHERE at >= ?`).get(since);
-      const reasons = await db.prepare(`SELECT reason, COUNT(*) AS n FROM drc_push_log WHERE at >= ? AND ${PUSH_LOG_FAILED} GROUP BY reason ORDER BY n DESC`).all(since);
+          FROM drc_push_log WHERE at >= ?${kindFilter}`).get(...args);
+      const reasons = await db.prepare(`SELECT reason, COUNT(*) AS n FROM drc_push_log WHERE at >= ?${kindFilter} AND ${PUSH_LOG_FAILED} GROUP BY reason ORDER BY n DESC`).all(...args);
       const total = Number(c?.total || 0);
       const success = Number(c?.success || 0);
       return { total, success, failed: total - success, failedByReason: reasons.map((r) => ({ reason: r.reason || 'unknown', n: Number(r.n) })) };
     };
     const lastSuccess = await db.prepare(`SELECT at, kind, document_id FROM drc_push_log WHERE ${PUSH_LOG_OK} ORDER BY id DESC LIMIT 1`).get();
     const lastFailure = await db.prepare(`SELECT at, reason, http_status, reply_status FROM drc_push_log WHERE ${PUSH_LOG_FAILED} ORDER BY id DESC LIMIT 1`).get();
+    const lastC5Failure = await db.prepare(`SELECT at, reason, http_status, document_id FROM drc_push_log
+        WHERE kind = 'TDD_RECEIPT' AND ${PUSH_LOG_FAILED} ORDER BY id DESC LIMIT 1`).get();
     // From the stored pushes, so receipts that arrived before the log existed count too.
     const c5 = await db.prepare(`SELECT p.id, p.received_at, d.doc_number FROM drc_pushes p LEFT JOIN documents d ON d.id = p.document_id
         WHERE p.kind = 'TDD_RECEIPT' AND p.duplicate_of IS NULL ORDER BY p.id DESC LIMIT 1`).get();
     return {
       last24h: await window(24 * 3600 * 1000),
       last7d: await window(7 * 24 * 3600 * 1000),
+      c5: {
+        last24h: await window(24 * 3600 * 1000, 'TDD_RECEIPT'),
+        last7d: await window(7 * 24 * 3600 * 1000, 'TDD_RECEIPT'),
+      },
       lastSuccess: lastSuccess ? { at: lastSuccess.at, kind: lastSuccess.kind, label: pushLogLabel(lastSuccess.kind), documentId: lastSuccess.document_id } : null,
       lastFailure: lastFailure ? { at: lastFailure.at, reason: lastFailure.reason, httpStatus: Number(lastFailure.http_status), replyStatus: lastFailure.reply_status } : null,
+      lastC5Failure: lastC5Failure ? { at: lastC5Failure.at, reason: lastC5Failure.reason, httpStatus: Number(lastC5Failure.http_status), documentId: lastC5Failure.document_id } : null,
       lastC5Receipt: c5 ? { at: c5.received_at, pushId: Number(c5.id), docNumber: c5.doc_number || null, kind: 'TDD_RECEIPT', label: PUSH_LOG_LABEL.TDD_RECEIPT } : null,
     };
   }

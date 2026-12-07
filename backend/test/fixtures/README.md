@@ -18,3 +18,10 @@ public places or into bug reports.
 
 - `synthetic-fta-mls-ap.xml`        an FTA acceptance (AP): no production row with this verdict was available
 - `synthetic-incoming-invoice.xml`  an incoming UBL invoice (CREATE / Invoice): no production row was available
+- `synthetic-c5-tdd-receipt.xml`    a sanitized C5 receipt (MAP_AND_SEND_TDD / Response, AS4 eb:Receipt from C5):
+  invented IDs, no certificate or signature. Used by `c5-reply.test.js`, which pins the exact reply SAP gets
+
+## dcppushservice.wsdl (SAP contract)
+
+The DCPPUSHSERVICE WSDL exported from an SAP ECC system (SOAMANAGER). The endpoint host and the
+BusinessApplicationID were replaced. Used by `push-contract.test.js`.

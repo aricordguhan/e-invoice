@@ -1014,12 +1014,13 @@ const respBadge = (s) => {
   return `<span class="pill ${cls}">${esc(RESP_LABEL[s] || s || 'Not sent')}</span>`;
 };
 const resultBadge = (r) => (r === 'failed' ? '<span class="pill REJECTED">Failed</span>' : '<span class="pill ACCEPTED">Success</span>');
-const responses = { result: 'all' };
+const responses = { result: 'all', kind: null };
 
 async function viewResponses() {
   freshMain();
   const isAdmin = can('admin');
   const filterBtn = (v, l) => `<button class="btn sm" data-result="${v}" aria-pressed="${responses.result === v}">${l}</button>`;
+  const c5FilterBtn = `<button class="btn sm" data-kind="TDD_RECEIPT" aria-pressed="${responses.kind === 'TDD_RECEIPT'}">C5 only</button>`;
   $('#main').innerHTML = `
     <div class="page-head">
       <div><h1>SAP responses</h1><p class="muted">Every push SAP DRC sent to us, and the response status of our documents</p></div>
@@ -1028,7 +1029,7 @@ async function viewResponses() {
     <div class="metrics" id="respTiles"><p class="muted">Loading…</p></div>
     <div class="card" id="pushLogCard" style="margin-bottom:14px">
       <div class="toolbar"><h2 style="margin:0">Push log</h2><span class="spacer"></span>
-        ${isAdmin ? `<div class="filter-btns" role="group" aria-label="Filter">${filterBtn('all', 'All')}${filterBtn('success', 'Success')}${filterBtn('failed', 'Failed')}</div>` : ''}</div>
+        ${isAdmin ? `<div class="filter-btns" role="group" aria-label="Result filter">${filterBtn('all', 'All')}${filterBtn('success', 'Success')}${filterBtn('failed', 'Failed')}</div><div class="filter-btns" role="group" aria-label="Kind filter">${c5FilterBtn}</div>` : ''}</div>
       <div id="pushLogBody">${isAdmin ? '<p class="muted">Loading…</p>' : '<p class="muted">Push log is visible to admins</p>'}</div>
     </div>
     <div class="card" id="respDocsCard"><h2>Documents waiting for or missing a response</h2>
@@ -1040,6 +1041,13 @@ async function viewResponses() {
     if (f) {
       responses.result = f.dataset.result;
       $$('[data-result]', $('#pushLogCard')).forEach((b) => b.setAttribute('aria-pressed', String(b === f)));
+      renderPushLog().catch((err) => toast(err.message, true));
+      return;
+    }
+    const kind = e.target.closest('[data-kind]');
+    if (kind) {
+      responses.kind = responses.kind === kind.dataset.kind ? null : kind.dataset.kind;
+      $$('[data-kind]', $('#pushLogCard')).forEach((b) => b.setAttribute('aria-pressed', String(b === kind && responses.kind === kind.dataset.kind)));
       renderPushLog().catch((err) => toast(err.message, true));
       return;
     }
@@ -1082,6 +1090,9 @@ async function renderRespSummary() {
       <div class="metric-label">${esc(label)}</div><div class="metric-value${small ? ' small' : ''}">${esc(value)}</div>
       ${sub ? `<div class="muted metric-sub">${esc(sub)}</div>` : ''}</div>`;
   const c5 = s.lastC5Receipt;
+  const c5Failure = s.lastC5Failure;
+  const c5Day = s.c5?.last24h || { success: 0, failed: 0 };
+  const c5Week = s.c5?.last7d || { success: 0, failed: 0 };
   const lf = s.lastFailure;
   $('#respTiles').innerHTML = [
     tile('Received 24h', d.total.toLocaleString(), '', `7 days: ${s.last7d.total.toLocaleString()}`),
@@ -1089,18 +1100,31 @@ async function renderRespSummary() {
     tile('Failed', d.failed.toLocaleString(), d.failed > 0 ? 'bad' : '',
       d.failedByReason.length ? d.failedByReason.map((r) => `${r.reason}: ${r.n}`).join(' · ') : `7 days: ${s.last7d.failed.toLocaleString()}`),
     tile('Last C5 receipt', c5 ? dt(c5.at) : 'none yet', '', c5 ? `${c5.label}${c5.docNumber ? ` · ${c5.docNumber}` : ''}` : '', true),
+    tile('C5 receipts 24h', `${c5Day.success.toLocaleString()} ok / ${c5Day.failed.toLocaleString()} failed`, c5Day.failed ? 'bad' : 'ok',
+      `7 days: ${c5Week.success.toLocaleString()} ok / ${c5Week.failed.toLocaleString()} failed`, true),
+    tile('Last C5 failure', c5Failure ? dt(c5Failure.at) : 'none', c5Failure ? 'bad' : '',
+      c5Failure ? `${c5Failure.reason || 'unknown'} (HTTP ${c5Failure.httpStatus})${c5Failure.documentId ? ` · ${c5Failure.documentId}` : ''}` : '', true),
     tile('Last failure', lf ? dt(lf.at) : 'none', lf ? 'warn' : '', lf ? `${lf.reason || 'unknown'} (HTTP ${lf.httpStatus}${lf.replyStatus ? `, ${lf.replyStatus}` : ''})` : '', true),
   ].join('');
 }
 
+// Kind column of the push log. A refused push (401/503/400) whose body could not be read has no kind;
+// a handshake or other non-POST request has none either and shows its method, as before.
+const pushKindLabel = (r) => {
+  if (r.kind) return r.label || r.kind;
+  if (r.method && r.method !== 'POST') return r.method;
+  return [400, 401, 503].includes(Number(r.http_status)) ? 'Unknown (refused before reading)' : '—';
+};
+
 async function renderPushLog() {
-  const rows = await api(`/api/drc/push-log?result=${encodeURIComponent(responses.result)}&limit=200`);
+  const kind = responses.kind ? `&kind=${encodeURIComponent(responses.kind)}` : '';
+  const rows = await api(`/api/drc/push-log?result=${encodeURIComponent(responses.result)}${kind}&limit=200`);
   if (state.view !== 'responses' || !$('#pushLogBody')) return;
   $('#pushLogBody').innerHTML = rows.length
     ? `<div class="table-wrap"><table class="fit-table"><thead><tr><th>Time</th><th>Result</th><th>Kind</th><th>Document</th><th class="num">HTTP</th><th>SAP status</th><th>Reason</th><th class="num">Duration</th><th></th></tr></thead><tbody>
        ${rows.map((r) => `<tr>
          <td>${esc(dt(r.at))}</td><td>${resultBadge(r.result)}</td>
-         <td>${esc(r.label || (r.method !== 'POST' ? r.method : '—'))}</td>
+         <td>${esc(pushKindLabel(r))}</td>
          <td class="mono">${esc(r.document_id || '')}</td>
          <td class="num">${esc(r.http_status)}</td><td>${esc(r.reply_status || '—')}</td>
          <td>${esc(r.reason || '')}</td>

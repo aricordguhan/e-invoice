@@ -69,14 +69,18 @@ test('bad credentials: one row with HTTP 401 and "bad credentials", nothing stor
   const t = await startTestServer(BASIC_ENV);
   try {
     const wrong = `Basic ${Buffer.from(`${PUSH_USER}:wrong-password-xyz`).toString('base64')}`;
-    const r = await push(t, { headers: { Authorization: wrong } });
+    const r = await push(t, { headers: { Authorization: wrong }, body: TDD_RECEIPT });
     assert.equal(r.status, 401);
+    assert.equal(r.text, '{"error":"Unauthorized"}');
     const rows = await logRows(t, 1);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].http_status, 401);
     assert.equal(rows[0].reason, 'bad credentials');
     assert.equal(rows[0].reply_status, null);
     assert.equal(rows[0].push_id, null);
+    assert.equal(rows[0].kind, 'TDD_RECEIPT');
+    assert.equal(rows[0].action, 'MAP_AND_SEND_TDD');
+    assert.equal(rows[0].document_id, 'FDC-EXT-TEST-0016');
     assert.equal(pushes(t).length, 0);
   } finally {
     await finish(t);
@@ -88,12 +92,16 @@ test('push not configured: one row with HTTP 503', async () => {
   const warn = console.warn;
   console.warn = () => {};
   try {
-    const r = await push(t);
+    const r = await push(t, { body: TDD_RECEIPT });
     assert.equal(r.status, 503);
+    assert.equal(r.text, '{"error":"DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD, or DRC_PUSH_TOKEN"}');
     const rows = await logRows(t, 1);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].http_status, 503);
     assert.equal(rows[0].reason, 'push not configured');
+    assert.equal(rows[0].kind, 'TDD_RECEIPT');
+    assert.equal(rows[0].action, 'MAP_AND_SEND_TDD');
+    assert.equal(rows[0].document_id, 'FDC-EXT-TEST-0016');
     assert.equal(pushes(t).length, 0);
   } finally {
     console.warn = warn;
@@ -112,6 +120,7 @@ test('body too large: one row with HTTP 400', async () => {
     assert.equal(rows.length, 1);
     assert.equal(rows[0].http_status, 400);
     assert.equal(rows[0].reason, 'body too large');
+    assert.equal(rows[0].kind, null);
     assert.equal(pushes(t).length, 0);
   } finally {
     console.warn = warn;
@@ -223,9 +232,40 @@ test('the summary shows the last C5 receipt', async () => {
     assert.equal((await t.ui('/api/drc/push-log/summary')).body.lastC5Receipt, null);
     await push(t, { body: TDD_RECEIPT });
     await logRows(t, 1);
+    const wrong = `Basic ${Buffer.from(`${PUSH_USER}:wrong-password-xyz`).toString('base64')}`;
+    const refused = await push(t, { headers: { Authorization: wrong }, body: TDD_RECEIPT });
+    assert.equal(refused.status, 401);
+    await logRows(t, 2);
     const s = (await t.ui('/api/drc/push-log/summary')).body;
     assert.equal(s.lastC5Receipt.label, 'Receipt from FTA (C5)');
     assert.ok(s.lastC5Receipt.at);
+    assert.deepEqual({ total: s.c5.last24h.total, success: s.c5.last24h.success, failed: s.c5.last24h.failed }, { total: 2, success: 1, failed: 1 });
+    assert.deepEqual({ total: s.c5.last7d.total, success: s.c5.last7d.success, failed: s.c5.last7d.failed }, { total: 2, success: 1, failed: 1 });
+    assert.equal(s.lastC5Failure.reason, 'bad credentials');
+    assert.equal(s.lastC5Failure.httpStatus, 401);
+    assert.equal(s.lastC5Failure.documentId, 'FDC-EXT-TEST-0016');
+    assert.ok(s.lastC5Failure.at);
+  } finally {
+    await finish(t);
+  }
+});
+
+test('?kind=TDD_RECEIPT&result=failed returns only failed C5 rows', async () => {
+  const t = await startTestServer(BASIC_ENV);
+  try {
+    await push(t, { body: TDD_RECEIPT });
+    await logRows(t, 1);
+    const wrong = `Basic ${Buffer.from(`${PUSH_USER}:wrong-password-xyz`).toString('base64')}`;
+    await push(t, { headers: { Authorization: wrong }, body: TDD_RECEIPT });
+    await push(t, { headers: { Authorization: wrong }, body: XML });
+    await logRows(t, 3);
+
+    const failedC5 = await t.ui('/api/drc/push-log?kind=TDD_RECEIPT&result=failed');
+    assert.equal(failedC5.status, 200);
+    assert.equal(failedC5.body.length, 1);
+    assert.equal(failedC5.body[0].kind, 'TDD_RECEIPT');
+    assert.equal(failedC5.body[0].result, 'failed');
+    assert.equal(failedC5.body[0].http_status, 401);
   } finally {
     await finish(t);
   }

@@ -102,6 +102,6 @@ test('Excel: a missing required column is still an error', async () => {
 
 test('the template and the sample CSV carry the optional columns', () => {
   const samples = path.join(__dirname, '..', 'samples');
-  const header = fs.readFileSync(path.join(samples, 'invoices.csv'), 'utf8').split('\n')[0].split(',');
+  const header = fs.readFileSync(path.join(samples, 'invoices.csv'), 'utf8').split(/\r?\n/)[0].split(',');
   for (const c of OPTIONAL_COLUMNS) assert.ok(header.includes(c), `sample CSV lacks ${c}`);
 });

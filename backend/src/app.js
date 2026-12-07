@@ -161,6 +161,15 @@ function createApp({ db, config }) {
     // On the token path a failed token check is the reason to give; otherwise the Basic-auth reason.
     const reason = result === 503 ? 'DRC_PUSH_USER/DRC_PUSH_PASSWORD and DRC_PUSH_TOKEN are not set'
       : result === 401 ? (token && !token.ok ? token.reason : basic.reason) : null;
+    // Best-effort classification for refused pushes. This only reads the parsed request body to
+    // label the log row; it never stores or processes the push and must never affect SAP's reply.
+    // A body-parser rejection (for example, an oversized body) never reaches this handler.
+    if (!handshake && (result === 401 || result === 503) && typeof req.body === 'string' && req.body) {
+      try {
+        const refused = readPush(req.body);
+        Object.assign(pushLog, { kind: refused.kind || null, action: refused.action || null, documentId: refused.documentId || null });
+      } catch { /* Logging is best-effort; preserve the existing refusal response. */ }
+    }
     logPushIn(console.log, req, { info: basic.info, result, reason, debug: config.drc.pushDebug });
 
     pushLog.reason = handshake ? 'handshake' : result === 503 ? 'push not configured' : result === 401 ? 'bad credentials' : null;
