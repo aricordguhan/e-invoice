@@ -475,8 +475,6 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   const FILTERS = {
     status: 'status = ?', country: 'country = ?', sourceSystem: 'source_system = ?', docType: 'doc_type = ?',
     companyCode: 'company_code = ?', batchId: 'batch_id = ?', from: 'issue_date >= ?', to: 'issue_date <= ?',
-    // Delivery of SAP DRC's response: NONE, PENDING, RECEIVED, FAILED (comma-separated for several).
-    responseStatus: 'response_status = ?',
   };
 
   async function list(q = {}) {
@@ -505,7 +503,6 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     const total = Number((await db.prepare(`SELECT COUNT(*) AS n FROM documents ${sql}`).get(...args)).n);
     const rows = (await db.prepare(`SELECT id, source_system, country, company_code, doc_type, doc_number, issue_date, currency, seller_name, seller_tax_id, buyer_name, buyer_tax_id,
       net_amount, tax_amount, gross_amount, status, authority_ref, attempts, ingest_channel, batch_id, updated_at, validation,
-      response_status, response_received_at, response_error,
       (SELECT a.event FROM audit_log a WHERE a.document_id = documents.id AND a.event IN (${MILESTONE_SQL}) ORDER BY a.id DESC LIMIT 1) AS milestone_event
       FROM documents ${sql} ORDER BY ${order} LIMIT ? OFFSET ?`)
       .all(...args, limit, offset))
@@ -956,73 +953,6 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     return row.decoded_content || readPush(row.body).content;
   }
 
-  // ---- push log: every request to the SAP DRC push endpoint ----------------------
-  // Written by app.js after the reply has gone out. Holds no body, header, credential or token.
-  const PUSH_LOG_FAILED = "(http_status <> 200 OR reply_status = 'FAILURE')";
-  const PUSH_LOG_OK = "(http_status = 200 AND (reply_status IS NULL OR reply_status <> 'FAILURE'))";
-  const clip = (v, n) => (v == null || v === '' ? null : String(v).slice(0, n));
-  const intOrNull = (v) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Math.round(Number(v)) : null);
-
-  async function logPushAttempt(e) {
-    await db.prepare(`INSERT INTO drc_push_log (at, method, path_kind, http_status, reply_status, reason, kind, action, document_id, push_id, system_id, bytes, duration_ms)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(e.at || now(), clip(e.method, 16) || '-', ['basic', 'token', 'none'].includes(e.pathKind) ? e.pathKind : 'none',
-        intOrNull(e.httpStatus) ?? 0, ['SUCCESS', 'FAILURE'].includes(e.replyStatus) ? e.replyStatus : null,
-        clip(e.reason, 80), clip(e.kind, 40), clip(e.action, 80), clip(e.documentId, 255), intOrNull(e.pushId),
-        clip(e.systemId, 255), intOrNull(e.bytes), intOrNull(e.durationMs));
-  }
-
-  // The label the push log shows for a kind (the TDD receipt is the FTA's C5 receipt).
-  const PUSH_LOG_LABEL = {
-    TDD_RECEIPT: 'Receipt from FTA (C5)',
-    DELIVERY_RECEIPT: 'Receipt from buyer access point (C3)',
-    FTA_MLS: 'FTA response (MLS)',
-    BUYER_MLS: 'Delivery to buyer (MLS)',
-  };
-  const pushLogLabel = (kind) => (kind ? PUSH_LOG_LABEL[kind] || kindLabel(kind) : null);
-  const pushLogRow = (r) => {
-    const failed = Number(r.http_status) !== 200 || r.reply_status === 'FAILURE';
-    return { ...r, push_id: r.push_id == null ? null : Number(r.push_id), label: pushLogLabel(r.kind), result: failed ? 'failed' : 'success' };
-  };
-
-  // Newest first. result: success | failed | all; kind: a push kind; limit: at most 500.
-  async function pushLog(q = {}) {
-    const where = [];
-    const args = [];
-    if (q.result === 'failed') where.push(PUSH_LOG_FAILED);
-    else if (q.result === 'success') where.push(PUSH_LOG_OK);
-    if (q.kind) { where.push('kind = ?'); args.push(String(q.kind)); }
-    const limit = Math.min(Math.max(Number(q.limit) || 100, 1), 500);
-    const rows = await db.prepare(`SELECT id, at, method, path_kind, http_status, reply_status, reason, kind, action, document_id, push_id, system_id, bytes, duration_ms
-        FROM drc_push_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, limit);
-    return rows.map(pushLogRow);
-  }
-
-  // Counts for the last 24 hours and 7 days, the last success and failure, and the last C5 receipt.
-  async function pushLogSummary() {
-    const window = async (ms) => {
-      const since = new Date(Date.now() - ms).toISOString();
-      const c = await db.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN ${PUSH_LOG_OK} THEN 1 ELSE 0 END) AS success
-          FROM drc_push_log WHERE at >= ?`).get(since);
-      const reasons = await db.prepare(`SELECT reason, COUNT(*) AS n FROM drc_push_log WHERE at >= ? AND ${PUSH_LOG_FAILED} GROUP BY reason ORDER BY n DESC`).all(since);
-      const total = Number(c?.total || 0);
-      const success = Number(c?.success || 0);
-      return { total, success, failed: total - success, failedByReason: reasons.map((r) => ({ reason: r.reason || 'unknown', n: Number(r.n) })) };
-    };
-    const lastSuccess = await db.prepare(`SELECT at, kind, document_id FROM drc_push_log WHERE ${PUSH_LOG_OK} ORDER BY id DESC LIMIT 1`).get();
-    const lastFailure = await db.prepare(`SELECT at, reason, http_status, reply_status FROM drc_push_log WHERE ${PUSH_LOG_FAILED} ORDER BY id DESC LIMIT 1`).get();
-    // From the stored pushes, so receipts that arrived before the log existed count too.
-    const c5 = await db.prepare(`SELECT p.id, p.received_at, d.doc_number FROM drc_pushes p LEFT JOIN documents d ON d.id = p.document_id
-        WHERE p.kind = 'TDD_RECEIPT' AND p.duplicate_of IS NULL ORDER BY p.id DESC LIMIT 1`).get();
-    return {
-      last24h: await window(24 * 3600 * 1000),
-      last7d: await window(7 * 24 * 3600 * 1000),
-      lastSuccess: lastSuccess ? { at: lastSuccess.at, kind: lastSuccess.kind, label: pushLogLabel(lastSuccess.kind), documentId: lastSuccess.document_id } : null,
-      lastFailure: lastFailure ? { at: lastFailure.at, reason: lastFailure.reason, httpStatus: Number(lastFailure.http_status), replyStatus: lastFailure.reply_status } : null,
-      lastC5Receipt: c5 ? { at: c5.received_at, pushId: Number(c5.id), docNumber: c5.doc_number || null, kind: 'TDD_RECEIPT', label: PUSH_LOG_LABEL.TDD_RECEIPT } : null,
-    };
-  }
-
   async function docNumberOf(documentId) {
     if (!documentId) return null;
     return (await db.prepare('SELECT doc_number FROM documents WHERE id = ?').get(documentId))?.doc_number ?? null;
@@ -1050,7 +980,6 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     list, get, dashboard, auditLog, tick, kick, submitOne, pollOne, retryResponse, startWorker, audit,
     storeDrcPush, processDrcPush, recordDrcPush, drcIdle, listDrcPushes, drcPushContent, drcPushFile, attachmentsFor, docNumberOf,
     unmatchedPushes, listIncoming, incomingXml, reparsePushes, recordResponseAttempt,
-    logPushAttempt, pushLog, pushLogSummary,
   };
 }
 

@@ -198,7 +198,6 @@ async function viewDashboard() {
       ${cards.map((c) => `<div class="metric${c.tone ? ` ${c.tone}` : ''}"${c.s ? ` data-s="${c.s}"` : ''}>
         <div class="metric-label">${esc(c.label)}</div><div class="metric-value">${esc(c.value)}</div></div>`).join('')}
     </div>
-    <div id="pushTile"></div>
     ${periodPanel}
     <div class="grid cols-2">
       <div class="card chart"><h2>Created per period</h2><p class="muted">Light bars: ingested. Dark bars: accepted.</p>${chart}</div>
@@ -228,7 +227,6 @@ async function viewDashboard() {
     location.hash = `cockpit?${f}`;
   });
   renderUnmatchedPushes().catch(() => {});
-  renderPushTile().catch(() => {});
   state.timer = setInterval(() => state.view === 'dashboard' && viewDashboard(), 15000);
 }
 
@@ -595,7 +593,6 @@ const party = (p) => `<dl class="kv">
 
 const TABS = {
   overview: (d, doc) => `${ftaNotice(d)}
-    ${responseDeliveryHtml(d)}
     <div class="grid cols-2">
       <div class="card"><h3>Document</h3><dl class="kv">
         <dt>Source system</dt><dd>${esc(d.source_system)} (${esc(d.ingest_channel)})</dd>
@@ -1005,154 +1002,9 @@ async function viewIncoming() {
   await renderIncoming();
 }
 
-// ---- SAP responses ----------------------------------------------------------
-// Every push SAP DRC sent (accepted, refused or failed; the log is admin-only) and the
-// documents whose DRC response is still pending or failed. Refreshes every 15 s while open.
-const RESP_LABEL = { NONE: 'Not sent', PENDING: 'Pending', RECEIVED: 'Received', FAILED: 'Failed' };
-const respBadge = (s) => {
-  const cls = { FAILED: 'REJECTED', RECEIVED: 'ACCEPTED', PENDING: 'SUBMITTED' }[s] || 'CANCELLED';
-  return `<span class="pill ${cls}">${esc(RESP_LABEL[s] || s || 'Not sent')}</span>`;
-};
-const resultBadge = (r) => (r === 'failed' ? '<span class="pill REJECTED">Failed</span>' : '<span class="pill ACCEPTED">Success</span>');
-const responses = { result: 'all' };
-
-async function viewResponses() {
-  freshMain();
-  const isAdmin = can('admin');
-  const filterBtn = (v, l) => `<button class="btn sm" data-result="${v}" aria-pressed="${responses.result === v}">${l}</button>`;
-  $('#main').innerHTML = `
-    <div class="page-head">
-      <div><h1>SAP responses</h1><p class="muted">Every push SAP DRC sent to us, and the response status of our documents</p></div>
-      <div class="toolbar" style="margin:0"><button class="btn sm" id="responsesRefresh">Refresh</button></div>
-    </div>
-    <div class="metrics" id="respTiles"><p class="muted">Loading…</p></div>
-    <div class="card" id="pushLogCard" style="margin-bottom:14px">
-      <div class="toolbar"><h2 style="margin:0">Push log</h2><span class="spacer"></span>
-        ${isAdmin ? `<div class="filter-btns" role="group" aria-label="Filter">${filterBtn('all', 'All')}${filterBtn('success', 'Success')}${filterBtn('failed', 'Failed')}</div>` : ''}</div>
-      <div id="pushLogBody">${isAdmin ? '<p class="muted">Loading…</p>' : '<p class="muted">Push log is visible to admins</p>'}</div>
-    </div>
-    <div class="card" id="respDocsCard"><h2>Documents waiting for or missing a response</h2>
-      <div id="respDocsBody"><p class="muted">Loading…</p></div></div>`;
-
-  $('#responsesRefresh').addEventListener('click', () => loadResponses().catch((e) => toast(e.message, true)));
-  $('#pushLogCard').addEventListener('click', (e) => {
-    const f = e.target.closest('[data-result]');
-    if (f) {
-      responses.result = f.dataset.result;
-      $$('[data-result]', $('#pushLogCard')).forEach((b) => b.setAttribute('aria-pressed', String(b === f)));
-      renderPushLog().catch((err) => toast(err.message, true));
-      return;
-    }
-    const v = e.target.closest('[data-push-view]');
-    if (v) openFrameModal(v.dataset.pushView, v.dataset.title);
-  });
-  $('#respDocsCard').addEventListener('click', async (e) => {
-    const retry = e.target.closest('[data-retry]');
-    if (retry) {
-      retry.disabled = true;
-      try {
-        const d = await api(`/api/documents/${encodeURIComponent(retry.dataset.retry)}/response/retry`, { method: 'POST' });
-        toast(`Response: ${RESP_LABEL[d.responseStatus] || d.responseStatus}`);
-      } catch (err) { toast(err.message, true); }
-      loadResponses().catch(() => {});
-      return;
-    }
-    const tr = e.target.closest('tr[data-id]');
-    if (tr) openDocument(tr.dataset.id);
-  });
-
-  await loadResponses();
-  state.timer = setInterval(() => { if (state.view === 'responses') loadResponses().catch(() => {}); }, 15000);
-}
-
-// Each section loads on its own, so one failing call does not blank the page.
-async function loadResponses() {
-  const sections = [renderRespSummary(), renderRespDocuments()];
-  if (can('admin')) sections.push(renderPushLog());
-  const results = await Promise.allSettled(sections);
-  const failed = results.find((r) => r.status === 'rejected');
-  if (failed) throw failed.reason;
-}
-
-async function renderRespSummary() {
-  const s = await api('/api/drc/push-log/summary');
-  if (state.view !== 'responses' || !$('#respTiles')) return;
-  const d = s.last24h;
-  const tile = (label, value, tone = '', sub = '', small = false) => `<div class="metric static${tone ? ` ${tone}` : ''}">
-      <div class="metric-label">${esc(label)}</div><div class="metric-value${small ? ' small' : ''}">${esc(value)}</div>
-      ${sub ? `<div class="muted metric-sub">${esc(sub)}</div>` : ''}</div>`;
-  const c5 = s.lastC5Receipt;
-  const lf = s.lastFailure;
-  $('#respTiles').innerHTML = [
-    tile('Received 24h', d.total.toLocaleString(), '', `7 days: ${s.last7d.total.toLocaleString()}`),
-    tile('Success', d.success.toLocaleString(), 'ok', `7 days: ${s.last7d.success.toLocaleString()}`),
-    tile('Failed', d.failed.toLocaleString(), d.failed > 0 ? 'bad' : '',
-      d.failedByReason.length ? d.failedByReason.map((r) => `${r.reason}: ${r.n}`).join(' · ') : `7 days: ${s.last7d.failed.toLocaleString()}`),
-    tile('Last C5 receipt', c5 ? dt(c5.at) : 'none yet', '', c5 ? `${c5.label}${c5.docNumber ? ` · ${c5.docNumber}` : ''}` : '', true),
-    tile('Last failure', lf ? dt(lf.at) : 'none', lf ? 'warn' : '', lf ? `${lf.reason || 'unknown'} (HTTP ${lf.httpStatus}${lf.replyStatus ? `, ${lf.replyStatus}` : ''})` : '', true),
-  ].join('');
-}
-
-async function renderPushLog() {
-  const rows = await api(`/api/drc/push-log?result=${encodeURIComponent(responses.result)}&limit=200`);
-  if (state.view !== 'responses' || !$('#pushLogBody')) return;
-  $('#pushLogBody').innerHTML = rows.length
-    ? `<div class="table-wrap"><table class="fit-table"><thead><tr><th>Time</th><th>Result</th><th>Kind</th><th>Document</th><th class="num">HTTP</th><th>SAP status</th><th>Reason</th><th class="num">Duration</th><th></th></tr></thead><tbody>
-       ${rows.map((r) => `<tr>
-         <td>${esc(dt(r.at))}</td><td>${resultBadge(r.result)}</td>
-         <td>${esc(r.label || (r.method !== 'POST' ? r.method : '—'))}</td>
-         <td class="mono">${esc(r.document_id || '')}</td>
-         <td class="num">${esc(r.http_status)}</td><td>${esc(r.reply_status || '—')}</td>
-         <td>${esc(r.reason || '')}</td>
-         <td class="num">${r.duration_ms == null ? '' : `${esc(r.duration_ms)} ms`}</td>
-         <td class="nowrap">${r.view ? `<button class="btn sm" data-push-view="${esc(r.view)}" data-title="${esc(r.label || 'SAP DRC push')}">View</button>` : ''}</td></tr>`).join('')}
-       </tbody></table></div>`
-    : `<p class="muted">${responses.result === 'all' ? 'No pushes received yet.' : `No ${responses.result === 'failed' ? 'failed' : 'successful'} pushes.`}</p>`;
-}
-
-async function renderRespDocuments() {
-  const data = await api('/api/documents?responseStatus=PENDING,FAILED&limit=200');
-  if (state.view !== 'responses' || !$('#respDocsBody')) return;
-  const isAdmin = can('admin');
-  $('#respDocsBody').innerHTML = data.rows.length
-    ? `<div class="table-wrap"><table class="fit-table"><thead><tr><th>Document</th><th>Country</th><th>Authority status</th><th>Response status</th><th>Last error</th><th>Received at</th>${isAdmin ? '<th></th>' : ''}</tr></thead><tbody>
-       ${data.rows.map((r) => `<tr class="clickable" data-id="${esc(r.id)}">
-         <td><span class="mono">${esc(r.doc_number)}</span><div class="muted mono" style="font-size:11.5px">${esc(r.id)}</div></td>
-         <td>${esc(r.country)}</td><td>${pill(r.status)}</td><td>${respBadge(r.response_status)}</td>
-         <td>${esc(r.response_error || '')}</td><td>${esc(dt(r.response_received_at) || '—')}</td>
-         ${isAdmin ? `<td class="nowrap"><button class="btn sm" data-retry="${esc(r.id)}"${r.status === 'SUBMITTED' ? '' : ' disabled title="Only a submitted document has a response to fetch"'}>Retry response</button></td>` : ''}</tr>`).join('')}
-       </tbody></table></div>`
-    : '<p class="muted">Every document has its response.</p>';
-}
-
-// Dashboard: SAP pushes in the last 24 hours, linking to the SAP responses page.
-async function renderPushTile() {
-  const s = await api('/api/drc/push-log/summary');
-  if (state.view !== 'dashboard' || !$('#pushTile')) return;
-  $('#pushTile').innerHTML = `<a class="metric push-tile ${s.last24h.failed ? 'bad' : 'ok'}" href="#responses">
-      <div class="metric-label">SAP pushes 24h</div>
-      <div><strong>${s.last24h.success.toLocaleString()}</strong> ok / <strong class="${s.last24h.failed ? 'sev-error' : ''}">${s.last24h.failed.toLocaleString()}</strong> failed</div></a>`;
-}
-
-// Document detail: the delivery of SAP DRC's response. The authority status is shown separately.
-function responseDeliveryHtml(d) {
-  const attempts = d.responseAttempts || [];
-  return `<div class="card" style="margin-bottom:14px"><h3>Response delivery</h3>
-    <p class="muted">Whether SAP DRC's response reached us. The authority status (${pill(d.status)}) is separate and never changed here.</p>
-    <dl class="kv">
-      <dt>Response status</dt><dd>${respBadge(d.responseStatus || 'NONE')}</dd>
-      <dt>Received at</dt><dd>${esc(dt(d.responseReceivedAt) || '—')}</dd>
-      <dt>Last error</dt><dd>${esc(d.responseError || '—')}</dd></dl>
-    ${attempts.length
-      ? `<div class="table-wrap" style="margin-top:10px"><table class="fit-table"><thead><tr><th>Time</th><th>Status</th><th>Action</th><th>Error</th></tr></thead><tbody>
-         ${attempts.map((x) => `<tr><td>${esc(dt(x.at))}</td><td>${respBadge(x.status)}</td><td class="mono">${esc(x.action || '')}</td><td>${esc(x.error || '')}</td></tr>`).join('')}
-         </tbody></table></div>`
-      : '<p class="muted" style="margin-top:10px">No response attempts recorded yet.</p>'}</div>`;
-}
-
 const VIEWS = {
   dashboard: viewDashboard, cockpit: viewCockpit, upload: viewUpload, audit: viewAudit, rules: viewRules,
-  companies: viewCompanies, drc: viewDrc, incoming: viewIncoming, responses: viewResponses,
+  companies: viewCompanies, drc: viewDrc, incoming: viewIncoming,
   // Users and ERP systems are sections of the administration page.
   admin: viewAdmin, users: viewAdmin, erp: viewAdmin,
 };
