@@ -414,6 +414,10 @@ const DRC_PUSH_COLUMNS = [
   ['match_key', 'TEXT'],
   // SAP message ID, when the push envelope carries one.
   ['sap_message_id', 'TEXT'],
+  // BUYER when SAP pushed it for the buyer's participant (AltPartnerId); NULL for our own (seller) side.
+  ['side', 'TEXT'],
+  // The incoming document a buyer-side push belongs to (never an outgoing document).
+  ['incoming_document_id', 'TEXT'],
 ];
 const MYSQL_DRC_PUSH_COLUMNS = [
   ['systemid', 'VARCHAR(255) NULL'],
@@ -427,6 +431,8 @@ const MYSQL_DRC_PUSH_COLUMNS = [
   ['action', 'VARCHAR(80) NULL'],
   ['match_key', 'VARCHAR(40) NULL'],
   ['sap_message_id', 'VARCHAR(255) NULL'],
+  ['side', 'VARCHAR(8) NULL'],
+  ['incoming_document_id', 'VARCHAR(40) NULL'],
 ];
 // Indexes created after their columns exist (SQLite: idempotent; MySQL: ignored when present).
 // dedupe_key is UNIQUE: a concurrent re-send cannot create two originals. Re-sent copies get

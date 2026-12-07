@@ -230,6 +230,10 @@ function readPush(body) {
   info.organizationId = localText('OrganizationId', xml) || localText('AltPartnerId', xml) || null;
   info.supplierTin = info.organizationId || supplierTinOf(content);
   info.sapMessageId = localText('MessageId', xml) || localText('MessageID', xml) || null;
+  // The participant whose business system the push is for (our seller participant for our own
+  // outgoing documents; the buyer's participant for buyer-side pushes), and the envelope receiver.
+  info.altPartnerId = localText('AltPartnerId', xml) || null;
+  info.receiverId = localText('ReceiverId', xml) || null;
   info.kind = classifyPush(info);
   return info;
 }
@@ -337,6 +341,31 @@ function mlsMessages(parsed, { prefix = 'FTA: ' } = {}) {
 // Human-readable kind label for the attachments list.
 const kindLabel = (kind) => PUSH_KIND[kind] || PUSH_KIND.UNKNOWN;
 
+// Labels of pushes SAP sent for the BUYER's participant (side = BUYER): they belong to an
+// incoming document, never to our outgoing one.
+const BUYER_PUSH_KIND = {
+  TDD_RECEIPT: 'Buyer TDD receipt (C5)',
+  FTA_MLS: 'FTA response to buyer TDD',
+  DELIVERY_RECEIPT: 'Buyer delivery receipt (C3)',
+  BUYER_MLS: 'Buyer MLS',
+  ERROR: 'Buyer-side error document',
+};
+const buyerKindLabel = (kind) => BUYER_PUSH_KIND[kind] || `${kindLabel(kind)} (buyer)`;
+
+// The identifiers a UBL party can be addressed by, lower-cased: "scheme:EndpointID", the bare
+// EndpointID and the CompanyID values. partyName: AccountingSupplierParty / AccountingCustomerParty.
+function partyParticipants(xml, partyName) {
+  const block = localBlocks(partyName, xml)[0] || '';
+  const out = new Set();
+  const endpoint = /<(?:[\w.-]+:)?EndpointID(?:\s[^>]*?schemeID="([^"]*)")?[^>]*>([^<]*)</.exec(block);
+  if (endpoint && endpoint[2].trim()) {
+    if (endpoint[1]) out.add(`${endpoint[1].trim()}:${endpoint[2].trim()}`.toLowerCase());
+    out.add(endpoint[2].trim().toLowerCase());
+  }
+  for (const id of localBlocks('CompanyID', block)) if (id.trim()) out.add(id.trim().toLowerCase());
+  return [...out];
+}
+
 // The fields an incoming invoice is listed by (UBL Invoice / CreditNote). Missing values are null.
 function incomingFields(xml) {
   const src = String(xml || '');
@@ -364,4 +393,5 @@ function incomingFields(xml) {
 module.exports = {
   escapeHtml, parsePush, drcPushLabel, attachmentFileName, safeFileBase, prettyXml, renderInvoiceHtml, xmlViewPage,
   readPush, classifyPush, parseMls, mlsMessages, unescapeXml, kindLabel, decodePushContent, localText, incomingFields, PUSH_KIND,
+  buyerKindLabel, BUYER_PUSH_KIND, partyParticipants,
 };

@@ -257,9 +257,37 @@ async function renderIncoming() {
     ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Invoice</th><th>Seller</th><th class="num">Gross</th><th>Linked</th><th></th></tr></thead><tbody>
        ${incoming.map((i) => `<tr><td>${esc(dt(i.received_at) || i.received_at)}</td><td class="mono">${esc(i.doc_number || '')}</td><td>${esc(i.seller_name || '')}</td>
          <td class="num">${money(i.gross_amount, i.currency)}</td><td>${i.linked_document_id ? 'our document' : '—'}</td>
-         <td style="white-space: nowrap"><a class="btn sm" href="${esc(i.invoice)}" target="_blank" rel="noopener">Invoice (HTML)</a></td></tr>`).join('')}
+         <td style="white-space: nowrap"><a class="btn sm" href="${esc(i.invoice)}" target="_blank" rel="noopener">Invoice (HTML)</a>
+           <button class="btn sm" data-incoming-messages="${esc(i.id)}" aria-expanded="false"${i.buyer_messages ? '' : ' disabled title="No buyer-side receipts or FTA responses yet"'}>Messages (${Number(i.buyer_messages || 0)})</button></td></tr>
+         <tr class="hidden" data-incoming-detail="${esc(i.id)}"><td colspan="6" class="wrap"><div class="muted">Loading…</div></td></tr>`).join('')}
        </tbody></table></div>`
     : '<p class="muted">No incoming documents yet.</p>';
+}
+
+// Buyer-side pushes (TDD receipt from C5, FTA response to the buyer's TDD) kept with one incoming
+// document, listed like the Attachments tab of our own documents.
+async function toggleIncomingMessages(button) {
+  const id = button.dataset.incomingMessages;
+  const row = $$('[data-incoming-detail]').find((r) => r.dataset.incomingDetail === id);
+  if (!row) return;
+  const open = row.classList.toggle('hidden') === false;
+  button.setAttribute('aria-expanded', String(open));
+  if (!open) return;
+  const cell = row.firstElementChild;
+  try {
+    const items = await api(`/api/incoming/${encodeURIComponent(id)}/attachments`);
+    cell.innerHTML = items.length
+      ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Message</th><th>Sender</th><th class="num">Size</th><th>Action</th><th>Document type</th><th></th></tr></thead><tbody>
+         ${items.map((m) => `<tr><td>${esc(dt(m.receivedAt) || m.receivedAt)}</td><td>${esc(m.label)}</td><td class="mono">${esc(m.sender || '')}</td>
+           <td class="num">${m.size ? `${(m.size / 1024).toFixed(1)} KB` : ''}</td><td class="mono">${esc(m.action || '')}</td><td class="mono">${esc(m.documentType || '')}</td>
+           <td style="white-space: nowrap"><button class="btn sm" data-view="${esc(m.view)}" data-title="${esc(m.label)}">View</button>
+             <a class="btn sm" href="${esc(m.download)}">Download</a></td></tr>`).join('')}
+         </tbody></table></div>`
+      : '<p class="muted">No buyer-side receipts or FTA responses for this invoice yet.</p>';
+    $$('[data-view]', cell).forEach((b) => b.addEventListener('click', () => openFrameModal(b.dataset.view, b.dataset.title)));
+  } catch (e) {
+    cell.innerHTML = `<p class="sev-error">${esc(e.message)}</p>`;
+  }
 }
 
 // A pushed XML (pretty-printed by the server) in a modal frame.
@@ -1002,6 +1030,10 @@ async function viewIncoming() {
     </div>
     <div class="card" id="incomingCard"><div id="incomingBody"><p class="muted">Loading…</p></div></div>`;
   $('#incomingRefresh').addEventListener('click', () => renderIncoming().catch((e) => toast(e.message, true)));
+  $('#incomingCard').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-incoming-messages]');
+    if (b) toggleIncomingMessages(b);
+  });
   await renderIncoming();
 }
 

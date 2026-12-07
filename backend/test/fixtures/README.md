@@ -20,6 +20,10 @@ public places or into bug reports.
 - `synthetic-incoming-invoice.xml`  an incoming UBL invoice (CREATE / Invoice): no production row was available
 - `synthetic-c5-tdd-receipt.xml`    a sanitized C5 receipt (MAP_AND_SEND_TDD / Response, AS4 eb:Receipt from C5):
   invented IDs, no certificate or signature. Used by `c5-reply.test.js`, which pins the exact reply SAP gets
+- `synthetic-c5-tdd-receipt-buyer.xml`  the same receipt pushed for the BUYER's participant (AltPartnerId and
+  OrganizationId `0235:1009876543`, the test buyer), with our invoice number as DocumentId
+- `synthetic-fta-mls-re-buyer.xml`  an FTA MLS (RE) on the buyer's TDD, AltPartnerId = the test buyer.
+  Both are used by `buyer-side-push.test.js`: they must never attach to our outgoing document
 
 ## dcppushservice.wsdl (SAP contract)
 

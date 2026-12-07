@@ -238,6 +238,9 @@ function createApp({ db, config }) {
     try {
       const out = await svc.processDrcPush(stored.id, { body, contentType: req.get('content-type') || null });
       const docNumber = await svc.docNumberOf(out.documentId);
+      if (out.result === 'buyer' || out.result === 'buyer-unmatched') {
+        console.log(`[drc push] buyer-side push (AltPartnerId is a buyer participant): ${out.incomingId ? 'kept with the incoming document' : 'no incoming document; kept under "Unmatched pushes"'}; no outgoing document changed`);
+      }
       if (out.result === 'unmatched') console.warn(`[drc push] no document matches DocumentId=${summary.documentId} DocumentName=${info.documentName || '-'}; kept under "Unmatched pushes"`);
       console.log(pushSummary({ ...summary, result: out.result }));
       console.log(`[access] POST /api/v1/drc/push 200 ${Date.now() - started}ms doc=${docNumber || '-'} push=${stored.id}`);
@@ -498,6 +501,9 @@ function createApp({ db, config }) {
   app.get('/api/incoming', viewer, wrap(async () => (await svc.listIncoming()).map((i) => ({
     ...i, pushView: `/api/drc/pushes/${i.push_id}/view`, invoice: `/api/incoming/${encodeURIComponent(i.id)}/invoice.html`,
   }))));
+  // Buyer-side receipts and FTA responses SAP pushed for one incoming document.
+  app.get('/api/incoming/:id/attachments', viewer, wrap(async (req) => (await svc.incomingAttachments(req.params.id))
+    .map((i) => ({ ...i, view: `/api/drc/pushes/${i.id}/view`, download: `/api/drc/pushes/${i.id}/download` }))));
   // The received invoice as a printable HTML page (same layout as our own invoices).
   app.get('/api/incoming/:id/invoice.html', viewer, wrap(async (req, res) => {
     const xml = await svc.incomingXml(req.params.id);

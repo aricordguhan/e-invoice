@@ -10,7 +10,7 @@ const { xmlToDocuments, XmlError } = require('./xml-import');
 const { validateDocument, hasErrors } = require('./validation');
 const { getPack } = require('./countries');
 const { withTransaction, AUDIT_UPDATE_TRIGGER } = require('./db');
-const { parsePush, drcPushLabel, attachmentFileName, readPush, parseMls, mlsMessages, localText, kindLabel, incomingFields } = require('./views');
+const { parsePush, drcPushLabel, attachmentFileName, readPush, parseMls, mlsMessages, localText, kindLabel, incomingFields, buyerKindLabel, partyParticipants } = require('./views');
 
 const STATUSES = ['VALIDATION_FAILED', 'READY', 'QUEUED', 'SUBMITTED', 'ACCEPTED', 'REJECTED', 'ERROR', 'CANCELLED', 'DISCARDED'];
 const EDITABLE = ['VALIDATION_FAILED', 'READY', 'REJECTED', 'ERROR'];
@@ -684,35 +684,94 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   //   3. AUTHORITY_REF     the SAP document/message ID returned on submit
   //   4. DOC_NUMBER_TIN    invoice number + the sender's (supplier's) TIN
   //   5. DOC_NUMBER        invoice number alone (kept for receipts that carry no TIN)
-  // Returns { doc, matchKey }; matchKey is stored on the push.
+  //
+  // Which side the push is for: SAP Peppol Exchange also pushes the BUYER participant's messages
+  // (same URL), with the same DocumentId (invoice number) as our outgoing document. <AltPartnerId>
+  // names the participant the push is for. Each candidate document is checked against it:
+  //   seller   AltPartnerId is the document's seller participant: the push is ours, as before
+  //   buyer    AltPartnerId is the document's buyer participant: never attached to it (see processPush)
+  //   unknown  AltPartnerId is neither seller nor buyer: matched as before (a participant we cannot
+  //            place is not proof of a buyer-side push), and the server log warns about it
+  // A push without AltPartnerId is matched exactly as before.
+  // Returns { doc, matchKey, participant, buyerDoc }; matchKey is stored on the push. participant:
+  // seller | unknown. buyerDoc: an outgoing document whose BUYER is AltPartnerId (set when no document matched).
   async function matchDocument(info) {
+    const strategies = [];
     if (info.invoiceUuid) {
       const uuid = info.invoiceUuid;
-      const byUuid = await db.prepare("SELECT * FROM documents WHERE payload LIKE ? OR authority_response LIKE ? ORDER BY updated_at DESC LIMIT 1")
-        .get(`%<cbc:UUID>${uuid}</cbc:UUID>%`, `%"value":"${uuid}"%`);
-      if (byUuid) return { doc: byUuid, matchKey: 'INVOICE_UUID' };
+      strategies.push(['INVOICE_UUID', () => db.prepare('SELECT * FROM documents WHERE payload LIKE ? OR authority_response LIKE ? ORDER BY updated_at DESC LIMIT 20')
+        .all(`%<cbc:UUID>${uuid}</cbc:UUID>%`, `%"value":"${uuid}"%`)]);
     }
     if (info.instanceId && /^[A-Za-z0-9-]+$/.test(info.instanceId)) {
-      const byInstance = await db.prepare('SELECT * FROM documents WHERE authority_response LIKE ? ORDER BY updated_at DESC LIMIT 1')
-        .get(`%"ticket":"${info.instanceId}"%`);
-      if (byInstance) return { doc: byInstance, matchKey: 'INSTANCE_ID' };
+      strategies.push(['INSTANCE_ID', () => db.prepare('SELECT * FROM documents WHERE authority_response LIKE ? ORDER BY updated_at DESC LIMIT 20')
+        .all(`%"ticket":"${info.instanceId}"%`)]);
     }
     if (info.documentId) {
-      const byRef = await db.prepare('SELECT * FROM documents WHERE authority_ref = ? ORDER BY updated_at DESC LIMIT 1').get(info.documentId);
-      if (byRef) return { doc: byRef, matchKey: 'AUTHORITY_REF' };
+      strategies.push(['AUTHORITY_REF', () => db.prepare('SELECT * FROM documents WHERE authority_ref = ? ORDER BY updated_at DESC LIMIT 20').all(info.documentId)]);
     }
     if (info.documentId && info.supplierTin) {
       // OrganizationId / EndpointID is scheme:value (0235:<TRN>); documents keep the bare TIN.
       const tin = String(info.supplierTin).replace(/^\d{4}:/, '');
-      const byNumberTin = await db.prepare('SELECT * FROM documents WHERE doc_number = ? AND seller_tax_id = ? ORDER BY created_at DESC LIMIT 1')
-        .get(info.documentId, tin);
-      if (byNumberTin) return { doc: byNumberTin, matchKey: 'DOC_NUMBER_TIN' };
+      strategies.push(['DOC_NUMBER_TIN', () => db.prepare('SELECT * FROM documents WHERE doc_number = ? AND seller_tax_id = ? ORDER BY created_at DESC LIMIT 20')
+        .all(info.documentId, tin)]);
     }
     if (info.documentId) {
-      const byNumber = await db.prepare('SELECT * FROM documents WHERE doc_number = ? ORDER BY created_at DESC LIMIT 1').get(info.documentId);
-      if (byNumber) return { doc: byNumber, matchKey: 'DOC_NUMBER' };
+      strategies.push(['DOC_NUMBER', () => db.prepare('SELECT * FROM documents WHERE doc_number = ? ORDER BY created_at DESC LIMIT 20').all(info.documentId)]);
     }
-    return { doc: null, matchKey: null };
+    let buyerDoc = null;
+    for (const [matchKey, rows] of strategies) {
+      for (const row of await rows()) {
+        const side = pushSideFor(row, info.altPartnerId);
+        if (side !== 'buyer') return { doc: row, matchKey, participant: side, buyerDoc: null };
+        if (!buyerDoc) buyerDoc = row;
+      }
+    }
+    return { doc: null, matchKey: null, participant: null, buyerDoc };
+  }
+
+  // The participant IDs (lower-case) of an outgoing document's seller or buyer: from the UBL we sent
+  // (EndpointID with its scheme, CompanyID), the stored endpoint, and the tax ID (a UAE TRN's first
+  // ten digits are the TIN used as Peppol endpoint).
+  function documentParticipants(row, which) {
+    const ids = new Set(partyParticipants(row.payload || '', which === 'seller' ? 'AccountingSupplierParty' : 'AccountingCustomerParty'));
+    const party = parseJsonOr(row.data)?.[which] || {};
+    const taxId = String((which === 'seller' ? row.seller_tax_id : row.buyer_tax_id) || '').trim().toLowerCase();
+    if (party.endpointId) ids.add(String(party.endpointId).trim().toLowerCase());
+    if (taxId) {
+      ids.add(taxId);
+      if (/^\d{15}$/.test(taxId)) ids.add(taxId.slice(0, 10));
+    }
+    return ids;
+  }
+  // Is participant (scheme:value or bare value) one of ids? Compared with and without the scheme.
+  const participantIn = (participant, ids) => {
+    const p = String(participant).trim().toLowerCase();
+    return ids.has(p) || ids.has(p.replace(/^\d{4}:/, ''));
+  };
+  // seller | buyer | unknown, for a push with this AltPartnerId and an outgoing document. No AltPartnerId: seller.
+  function pushSideFor(row, altPartnerId) {
+    if (!altPartnerId) return 'seller';
+    if (participantIn(altPartnerId, documentParticipants(row, 'seller'))) return 'seller';
+    if (participantIn(altPartnerId, documentParticipants(row, 'buyer'))) return 'buyer';
+    return 'unknown';
+  }
+
+  // The incoming document a buyer-side push belongs to: same invoice number, preferring the one
+  // whose buyer is AltPartnerId, then the one linked to the outgoing document whose buyer it is.
+  // isBuyer: AltPartnerId is a buyer we know (of an incoming or of an outgoing document).
+  async function buyerSideTarget(info, buyerDoc) {
+    if (!info.altPartnerId || !info.documentId) return { isBuyer: Boolean(buyerDoc), incoming: null };
+    const rows = await db.prepare('SELECT * FROM incoming_documents WHERE doc_number = ? ORDER BY received_at DESC LIMIT 20').all(info.documentId);
+    const buyerIds = (r) => {
+      const ids = new Set();
+      const v = String(r.buyer_tax_id || '').trim().toLowerCase();
+      if (v) { ids.add(v); if (/^\d{15}$/.test(v)) ids.add(v.slice(0, 10)); }
+      return ids;
+    };
+    const byBuyer = rows.find((r) => participantIn(info.altPartnerId, buyerIds(r)));
+    if (byBuyer) return { isBuyer: true, incoming: byBuyer };
+    if (!buyerDoc) return { isBuyer: false, incoming: null };
+    return { isBuyer: true, incoming: rows.find((r) => r.linked_document_id === buyerDoc.id) || rows[0] || null };
   }
 
   // One row per response-delivery attempt (never a submission). Used by the
@@ -735,8 +794,19 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
       }
       if (info.kind === 'INCOMING_INVOICE') return processIncoming(pushId, info);
 
-      const { doc, matchKey } = await matchDocument(info);
+      const { doc, matchKey, participant, buyerDoc } = await matchDocument(info);
+      if (doc && participant === 'unknown') {
+        console.warn(`[drc push] AltPartnerId ${info.altPartnerId} is neither the seller nor the buyer participant of ${doc.id} (matched by ${matchKey}); attached as before`);
+      }
       if (!doc) {
+        // A push for the BUYER's participant: kept with the incoming document for that invoice (or
+        // unmatched). It never touches an outgoing document: no status, verdict, response or event.
+        const buyer = await buyerSideTarget(info, buyerDoc);
+        if (buyer.isBuyer) {
+          await db.prepare("UPDATE drc_pushes SET document_id = NULL, match_key = ?, side = 'BUYER', incoming_document_id = ? WHERE id = ?")
+            .run(buyer.incoming ? 'BUYER_PARTICIPANT' : null, buyer.incoming?.id ?? null, pushId);
+          return { id: pushId, documentId: null, result: buyer.incoming ? 'buyer' : 'buyer-unmatched', incomingId: buyer.incoming?.id ?? null };
+        }
         await db.prepare('UPDATE drc_pushes SET document_id = NULL, match_key = NULL WHERE id = ?').run(pushId);
         return { id: pushId, documentId: null, result: 'unmatched' };
       }
@@ -902,15 +972,36 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
 
   // Incoming documents, newest first (the cockpit's "Incoming" list).
   async function listIncoming() {
-    return db.prepare('SELECT * FROM incoming_documents ORDER BY received_at DESC LIMIT 100').all();
+    return (await db.prepare(`SELECT i.*, (SELECT COUNT(*) FROM drc_pushes p WHERE p.incoming_document_id = i.id AND p.duplicate_of IS NULL) AS buyer_messages
+        FROM incoming_documents i ORDER BY i.received_at DESC LIMIT 100`).all()).map((r) => ({ ...r, buyer_messages: Number(r.buyer_messages || 0) }));
+  }
+
+  // The buyer-side pushes (receipts, FTA MLS) kept with one incoming document, oldest first.
+  async function incomingAttachments(incomingId) {
+    if (!(await db.prepare('SELECT id FROM incoming_documents WHERE id = ?').get(incomingId))) throw new ActionError('Incoming document not found', 404);
+    const rows = await db.prepare('SELECT id, received_at, body, kind, action FROM drc_pushes WHERE incoming_document_id = ? AND duplicate_of IS NULL ORDER BY id').all(incomingId);
+    return rows.map((r) => {
+      const info = readPush(r.body);
+      const kind = r.kind || info.kind;
+      return {
+        id: r.id, receivedAt: r.received_at, kind, label: buyerKindLabel(kind), short: drcPushLabel(parsePush(r.body)).short,
+        action: r.action || info.action, documentType: info.documentType, sender: info.sender || null, size: info.bytes,
+      };
+    });
   }
 
   // Pushes that did not match one of our documents (and are not duplicates or incoming invoices).
   async function unmatchedPushes() {
-    const rows = await db.prepare("SELECT id, received_at, action, kind, document_name, systemid, body FROM drc_pushes WHERE document_id IS NULL AND duplicate_of IS NULL AND (kind IS NULL OR kind <> 'INCOMING_INVOICE') ORDER BY id DESC LIMIT 100").all();
+    // Buyer-side pushes kept with an incoming document are not unmatched.
+    const rows = await db.prepare("SELECT id, received_at, action, kind, document_name, systemid, side, body FROM drc_pushes WHERE document_id IS NULL AND incoming_document_id IS NULL AND duplicate_of IS NULL AND (kind IS NULL OR kind <> 'INCOMING_INVOICE') ORDER BY id DESC LIMIT 100").all();
     return rows.map((r) => {
       const info = readPush(r.body);
-      return { id: r.id, receivedAt: r.received_at, action: r.action || info.action, documentType: info.documentType, documentId: info.documentId, documentName: r.document_name || info.documentName, kind: r.kind || info.kind, kindLabel: kindLabel(r.kind || info.kind), systemid: r.systemid };
+      const kind = r.kind || info.kind;
+      return {
+        id: r.id, receivedAt: r.received_at, action: r.action || info.action, documentType: info.documentType, documentId: info.documentId,
+        documentName: r.document_name || info.documentName, kind, side: r.side || null,
+        kindLabel: r.side === 'BUYER' ? buyerKindLabel(kind) : kindLabel(kind), systemid: r.systemid,
+      };
     });
   }
 
@@ -980,10 +1071,17 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     BUYER_MLS: 'Delivery to buyer (MLS)',
   };
   const pushLogLabel = (kind) => (kind ? PUSH_LOG_LABEL[kind] || kindLabel(kind) : null);
+  // side: BUYER when the stored push was for the buyer's participant (known once it is processed).
   const pushLogRow = (r) => {
     const failed = Number(r.http_status) !== 200 || r.reply_status === 'FAILURE';
-    return { ...r, push_id: r.push_id == null ? null : Number(r.push_id), label: pushLogLabel(r.kind), result: failed ? 'failed' : 'success' };
+    const label = pushLogLabel(r.kind);
+    return {
+      ...r, push_id: r.push_id == null ? null : Number(r.push_id), side: r.side || null,
+      label: label && r.side === 'BUYER' ? `${label} (buyer)` : label, result: failed ? 'failed' : 'success',
+    };
   };
+  // Leaves out log rows of stored buyer-side pushes (for the C5 figures, which are about our own documents).
+  const NOT_BUYER_SIDE = "NOT EXISTS (SELECT 1 FROM drc_pushes bp WHERE bp.id = drc_push_log.push_id AND bp.side = 'BUYER')";
 
   // Newest first. result: success | failed | all; kind: a push kind; limit: at most 500.
   async function pushLog(q = {}) {
@@ -991,10 +1089,13 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     const args = [];
     if (q.result === 'failed') where.push(PUSH_LOG_FAILED);
     else if (q.result === 'success') where.push(PUSH_LOG_OK);
-    if (q.kind) { where.push('kind = ?'); args.push(String(q.kind)); }
+    if (q.kind) { where.push('drc_push_log.kind = ?'); args.push(String(q.kind)); }
     const limit = Math.min(Math.max(Number(q.limit) || 100, 1), 500);
-    const rows = await db.prepare(`SELECT id, at, method, path_kind, http_status, reply_status, reason, kind, action, document_id, push_id, system_id, bytes, duration_ms
-        FROM drc_push_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, limit);
+    const rows = await db.prepare(`SELECT drc_push_log.id, drc_push_log.at, drc_push_log.method, drc_push_log.path_kind, drc_push_log.http_status,
+          drc_push_log.reply_status, drc_push_log.reason, drc_push_log.kind, drc_push_log.action, drc_push_log.document_id, drc_push_log.push_id,
+          drc_push_log.system_id, drc_push_log.bytes, drc_push_log.duration_ms, p.side
+        FROM drc_push_log LEFT JOIN drc_pushes p ON p.id = drc_push_log.push_id
+        ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY drc_push_log.id DESC LIMIT ?`).all(...args, limit);
     return rows.map(pushLogRow);
   }
 
@@ -1002,7 +1103,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   async function pushLogSummary() {
     const window = async (ms, kind = null) => {
       const since = new Date(Date.now() - ms).toISOString();
-      const kindFilter = kind ? ' AND kind = ?' : '';
+      const kindFilter = kind ? ` AND kind = ? AND ${NOT_BUYER_SIDE}` : '';
       const args = kind ? [since, kind] : [since];
       const c = await db.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN ${PUSH_LOG_OK} THEN 1 ELSE 0 END) AS success
           FROM drc_push_log WHERE at >= ?${kindFilter}`).get(...args);
@@ -1014,10 +1115,10 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     const lastSuccess = await db.prepare(`SELECT at, kind, document_id FROM drc_push_log WHERE ${PUSH_LOG_OK} ORDER BY id DESC LIMIT 1`).get();
     const lastFailure = await db.prepare(`SELECT at, reason, http_status, reply_status FROM drc_push_log WHERE ${PUSH_LOG_FAILED} ORDER BY id DESC LIMIT 1`).get();
     const lastC5Failure = await db.prepare(`SELECT at, reason, http_status, document_id FROM drc_push_log
-        WHERE kind = 'TDD_RECEIPT' AND ${PUSH_LOG_FAILED} ORDER BY id DESC LIMIT 1`).get();
-    // From the stored pushes, so receipts that arrived before the log existed count too.
+        WHERE kind = 'TDD_RECEIPT' AND ${PUSH_LOG_FAILED} AND ${NOT_BUYER_SIDE} ORDER BY id DESC LIMIT 1`).get();
+    // From the stored pushes, so receipts that arrived before the log existed count too. Our own C5 only.
     const c5 = await db.prepare(`SELECT p.id, p.received_at, d.doc_number FROM drc_pushes p LEFT JOIN documents d ON d.id = p.document_id
-        WHERE p.kind = 'TDD_RECEIPT' AND p.duplicate_of IS NULL ORDER BY p.id DESC LIMIT 1`).get();
+        WHERE p.kind = 'TDD_RECEIPT' AND p.duplicate_of IS NULL AND (p.side IS NULL OR p.side <> 'BUYER') ORDER BY p.id DESC LIMIT 1`).get();
     return {
       last24h: await window(24 * 3600 * 1000),
       last7d: await window(7 * 24 * 3600 * 1000),
@@ -1058,7 +1159,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     ingest, ingestCsv, ingestXml, update, applyFixes, revalidate, submit, discard, cancel, refresh,
     list, get, dashboard, auditLog, tick, kick, submitOne, pollOne, retryResponse, startWorker, audit,
     storeDrcPush, processDrcPush, recordDrcPush, drcIdle, listDrcPushes, drcPushContent, drcPushFile, attachmentsFor, docNumberOf,
-    unmatchedPushes, listIncoming, incomingXml, reparsePushes, recordResponseAttempt,
+    unmatchedPushes, listIncoming, incomingAttachments, incomingXml, reparsePushes, recordResponseAttempt,
     logPushAttempt, pushLog, pushLogSummary,
   };
 }
