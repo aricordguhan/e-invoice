@@ -287,6 +287,21 @@ a push to `/api/v1/drc/push`. A Schematron rejection from DRC is shown per rule,
 document is set to Rejected (not retried). While a document waits for the FTA,
 the cockpit shows the latest SAP milestone (for example "Delivered to buyer access point").
 
+**Outbound envelope.** `DRC_ENVELOPE` decides whether the generated UBL document is
+wrapped in a Standard Business Document Header (SBDH):
+
+- `auto` (default): an SBDH in SOAP mode, as before; the REST API gets the raw document.
+- `sbdh`: always wrap the document (also for a REST submit).
+- `none`: never add an SBDH (SOAP mode still gets its SOAP envelope).
+
+The SBDH sender and receiver are normally read from the document's seller and buyer
+`cbc:EndpointID`. Set `PEPPOL_SENDER_ID` and `PEPPOL_RECEIVER_ID` to use fixed Peppol
+participant IDs instead. The format is a four-digit ISO 6523 scheme, a colon and the
+value, for example `0235:1000619393`; an invalid value stops the app at start-up with a
+`ConfigError`. When a configured ID and the document's EndpointID are both present and
+differ, the document is not sent: it is parked as `VALIDATION_FAILED` with a message
+naming the setting to fix. Such a document is never retried automatically.
+
 SAP can authenticate a push in either of two ways, and a push is accepted if either
 one matches:
 
@@ -298,17 +313,53 @@ one matches:
   A wrong token or systemid gets HTTP 401, and nothing is stored.
 
 Every accepted push is stored in full in `drc_pushes` (received time, `systemid`,
-`partnerid`, content type, length, body, plus the decoded content, its kind, its
-DocumentName and a dedupe key). Each push writes one summary line to the log:
+`partnerid`, content type, length, body, plus the decoded content, its kind, the
+correlation key and a dedupe key). Each push writes one summary line to the log:
 `[drc push] time=… systemid=… action=… documentType=… documentId=… kind=… result=… reply=… duplicate=yes|no`.
 The token never appears in the log: the path is logged as `/api/v1/drc/push/<redacted>`.
 
-Re-sent copies of a push (same Action, DocumentType, DocumentId, DocumentName and
-content) are stored with `duplicate_of` set and change nothing: no history events,
-no attachments, no status changes. Pushes that match none of our documents are listed
-on the dashboard under "Unmatched SAP DRC pushes". Incoming invoices (`CREATE` /
-`Invoice`) are stored as incoming documents (`incoming_documents`, status RECEIVED);
-they are never submitted by this app.
+A push is matched to one of our documents in this order, and the key used is stored
+on the push (`match_key`):
+
+1. `INVOICE_UUID`: the `cbc:UUID` of the invoice the message is about.
+2. `INSTANCE_ID`: the SBDH InstanceIdentifier (SAP also puts it in `DocumentName`).
+3. `AUTHORITY_REF`: the SAP document/message ID returned when the invoice was submitted.
+4. `DOC_NUMBER_TIN`: the invoice number plus the sender's (supplier's) TIN, for when
+   invoice numbers repeat across suppliers.
+5. `DOC_NUMBER`: the invoice number alone, for messages that carry no TIN.
+
+A push that matches none of these is still stored and answered, and is listed on the
+dashboard under "Unmatched SAP DRC pushes". Incoming invoices (`CREATE` / `Invoice`)
+are stored as incoming documents (`incoming_documents`, status RECEIVED); they are
+never submitted by this app.
+
+Re-sent copies of a push are deduplicated by the SAP message ID when the envelope has
+one, else by a SHA-256 of the raw body. The dedupe key has a UNIQUE index, so two
+concurrent copies cannot both become the original. A copy is stored with `duplicate_of`
+set and changes nothing: no history events, no attachments, no status changes. A
+duplicate is answered `200`; a non-SOAP caller also gets `{"duplicate":true}` and the
+`X-DRC-Duplicate: true` header. A SOAP envelope keeps `DRC_PUSH_REPLY`'s answer, so SAP
+never sees an unexpected reply shape.
+
+`DRC_PUSH_MAX_BODY` sets the largest accepted push body, using express size syntax
+(`512kb`, `5mb`, `1048576`); the default is `5mb`. A larger body is rejected with
+HTTP 400 and is not stored.
+
+Delivery of DRC's answer is tracked separately from the authority's verdict. A document
+has `response_status`:
+
+- `NONE`: no response expected yet.
+- `PENDING`: submitted, waiting for the push (or for a poll).
+- `RECEIVED`: a matching push (or poll) delivered the response.
+- `FAILED`: the response arrived but could not be applied, or a retry failed.
+
+The cockpit shows two badges, for example `Authority: ACCEPTED` and
+`Response: FAILED (retry)`. An admin can use **Retry response**; it only re-fetches or
+polls the response, and never submits the invoice again. Each attempt is recorded in
+`drc_response_attempts`. From the command line,
+`npm run drc-replay -- --response-only [docNumber]` does the same for submitted
+documents. For a SOAP connector with no status endpoint the retry explains that the
+response can only arrive by push, and still does not resubmit.
 
 `DRC_PUSH_REPLY` sets the answer to SAP's push. `response` (default) is HTTP 200,
 `text/xml; charset=UTF-8`, and the `DcpPushServiceResponse` inside a SOAP envelope.

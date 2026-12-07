@@ -114,8 +114,12 @@ async function start() {
 
 function route() {
   clearInterval(state.timer);
-  const view = (location.hash.slice(1).split('?')[0] || 'dashboard');
+  const requested = (location.hash.slice(1).split('?')[0] || 'dashboard');
+  // Hidden sidebar entries still resolve safely for old links:
+  // "companies" opens the dashboard, "erp" opens the Users administration page.
+  const view = requested === 'companies' ? 'dashboard' : requested === 'erp' ? 'users' : requested;
   state.view = VIEWS[view] ? view : 'dashboard';
+  if (view !== requested) history.replaceState(null, '', `#${state.view}`);
   $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === state.view));
   VIEWS[state.view]().catch((e) => toast(e.message, true));
 }
@@ -222,37 +226,38 @@ async function viewDashboard() {
     const f = tr.dataset.country ? `country=${tr.dataset.country}` : tr.dataset.source ? `sourceSystem=${tr.dataset.source}` : `batchId=${tr.dataset.batch}`;
     location.hash = `cockpit?${f}`;
   });
-  loadDrcCards().catch(() => {});
+  renderUnmatchedPushes().catch(() => {});
   state.timer = setInterval(() => state.view === 'dashboard' && viewDashboard(), 15000);
 }
 
-// Dashboard cards for SAP DRC traffic: pushes that matched no document, and the incoming
-// documents SAP delivered to us (not ours to submit).
-async function loadDrcCards() {
-  const [unmatched, incoming] = await Promise.all([api('/api/drc/unmatched'), api('/api/incoming')]);
+// Dashboard / SAP DRC card: pushes that matched no document.
+async function renderUnmatchedPushes() {
+  const unmatched = await api('/api/drc/unmatched');
   if (!['dashboard', 'drc'].includes(state.view) || !$('#main')) return;
   $('#main').insertAdjacentHTML('beforeend', `
-    <div class="grid cols-2" id="drcCards">
-      <div class="card"><h3>Unmatched SAP DRC pushes</h3>
-        ${unmatched.length
-          ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Kind</th><th>Document</th><th>Ticket</th><th></th></tr></thead><tbody>
-             ${unmatched.map((p) => `<tr><td>${esc(dt(p.receivedAt) || p.receivedAt)}</td><td>${esc(p.kindLabel)}</td><td class="mono">${esc(p.documentId || '')}</td>
-               <td class="mono">${esc((p.documentName || '').slice(0, 12))}</td>
-               <td><button class="btn sm" data-view="${esc(p.view)}" data-title="${esc(p.kindLabel)}">View</button></td></tr>`).join('')}
-             </tbody></table></div>`
-          : '<p class="muted">Every SAP DRC push matched one of our documents.</p>'}
-      </div>
-      <div class="card"><h3>Incoming documents</h3>
-        ${incoming.length
-          ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Invoice</th><th>Seller</th><th class="num">Gross</th><th>Linked</th><th></th></tr></thead><tbody>
-             ${incoming.map((i) => `<tr><td>${esc(dt(i.received_at) || i.received_at)}</td><td class="mono">${esc(i.doc_number || '')}</td><td>${esc(i.seller_name || '')}</td>
-               <td class="num">${money(i.gross_amount, i.currency)}</td><td>${i.linked_document_id ? 'our document' : '—'}</td>
-               <td><a class="btn sm" href="${esc(i.invoice)}" target="_blank" rel="noopener">Invoice (HTML)</a></td></tr>`).join('')}
-             </tbody></table></div>`
-          : '<p class="muted">No incoming documents yet.</p>'}
-      </div>
+    <div class="card" id="unmatchedPushes"><h3>Unmatched SAP DRC pushes</h3>
+      ${unmatched.length
+        ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Kind</th><th>Document</th><th>Ticket</th><th></th></tr></thead><tbody>
+           ${unmatched.map((p) => `<tr><td>${esc(dt(p.receivedAt) || p.receivedAt)}</td><td>${esc(p.kindLabel)}</td><td class="mono">${esc(p.documentId || '')}</td>
+             <td class="mono">${esc((p.documentName || '').slice(0, 12))}</td>
+             <td><button class="btn sm" data-view="${esc(p.view)}" data-title="${esc(p.kindLabel)}">View</button></td></tr>`).join('')}
+           </tbody></table></div>`
+        : '<p class="muted">Every SAP DRC push matched one of our documents.</p>'}
     </div>`);
-  $$('[data-view]', $('#drcCards')).forEach((b) => b.addEventListener('click', () => openFrameModal(b.dataset.view, b.dataset.title)));
+  $$('[data-view]', $('#unmatchedPushes')).forEach((b) => b.addEventListener('click', () => openFrameModal(b.dataset.view, b.dataset.title)));
+}
+
+// Incoming documents page: invoices other companies sent to us through SAP Peppol.
+async function renderIncoming() {
+  const incoming = await api('/api/incoming');
+  if (state.view !== 'incoming' || !$('#incomingBody')) return;
+  $('#incomingBody').innerHTML = incoming.length
+    ? `<div class="table-wrap"><table><thead><tr><th>Received</th><th>Invoice</th><th>Seller</th><th class="num">Gross</th><th>Linked</th><th></th></tr></thead><tbody>
+       ${incoming.map((i) => `<tr><td>${esc(dt(i.received_at) || i.received_at)}</td><td class="mono">${esc(i.doc_number || '')}</td><td>${esc(i.seller_name || '')}</td>
+         <td class="num">${money(i.gross_amount, i.currency)}</td><td>${i.linked_document_id ? 'our document' : '—'}</td>
+         <td style="white-space: nowrap"><a class="btn sm" href="${esc(i.invoice)}" target="_blank" rel="noopener">Invoice (HTML)</a></td></tr>`).join('')}
+       </tbody></table></div>`
+    : '<p class="muted">No incoming documents yet.</p>';
 }
 
 // A pushed XML (pretty-printed by the server) in a modal frame.
@@ -509,6 +514,11 @@ function renderDrawer() {
   const a = new Set(d.allowedActions);
   const op = can('operator');
   const errs = d.validation.filter((m) => m.severity === 'error' && m.source !== 'FTA').length;
+  // The authority's verdict (status) and the delivery of DRC's response are separate.
+  const resp = d.responseStatus || 'NONE';
+  const respLabel = { NONE: 'not sent', PENDING: 'PENDING', RECEIVED: 'RECEIVED', FAILED: 'FAILED (retry)' }[resp] || resp;
+  const respPill = `<span class="pill ${resp === 'FAILED' ? 'REJECTED' : resp === 'RECEIVED' ? 'ACCEPTED' : 'SUBMITTED'}" title="${esc(d.responseError || '')}">Response: ${esc(respLabel)}</span>`;
+  const authorityPill = `<span class="pill ${esc(d.status)}">Authority: ${esc(LABEL[d.status] || d.status)}</span>`;
   const tabs = [['overview', 'Overview'], ['validation', `Validation (${d.validation.length})`], ['payload', 'Payload'], ['authority', 'Authority response'], ['attachments', 'Attachments'], ['history', `History (${d.history.length})`]];
   // After the FTA's verdict the actions that would move the document back are disabled, with the reason.
   const lock = d.ftaLock;
@@ -518,10 +528,11 @@ function renderDrawer() {
   $('#drawerBody').innerHTML = `
     <div class="page-head" style="margin:0">
       <div><h1>${esc(DOC_TYPE[d.doc_type] || d.doc_type)} <span class="mono">${esc(d.doc_number)}</span></h1>
-        <div>${pill(d.status)}${d.milestone ? ` <strong>${esc(d.milestone)}</strong>` : ''} <span class="muted">${esc(d.id)} · ${esc(packName(d.country))} · ${esc(d.scheme || '')}</span></div></div>
+        <div>${authorityPill} ${respPill}${d.milestone ? ` <strong>${esc(d.milestone)}</strong>` : ''} <span class="muted">${esc(d.id)} · ${esc(packName(d.country))} · ${esc(d.scheme || '')}</span></div></div>
       <div class="toolbar">
         ${op && a.has('submit') ? '<button class="btn primary" data-act="submit">Submit</button>' : ''}
         ${op && a.has('refresh') ? '<button class="btn" data-act="refresh">Check status</button>' : ''}
+        ${can('admin') && a.has('response-retry') && resp !== 'RECEIVED' ? '<button class="btn" data-act="response-retry" title="Fetch the response again; the invoice is never submitted again">Retry response</button>' : ''}
         ${op && a.has('apply-fixes') ? `<button class="btn" data-act="apply-fixes"${lockAttr}>Apply suggested fixes</button>` : ''}
         ${op && a.has('revalidate') ? `<button class="btn" data-act="revalidate"${lockAttr}>Revalidate</button>` : ''}
         ${op && a.has('cancel') ? `<button class="btn danger" data-act="cancel"${lockAttr}>Cancel at authority</button>` : ''}
@@ -547,8 +558,11 @@ async function docAction(action) {
     if (!reason) return;
   }
   try {
-    current = await api(`/api/documents/${encodeURIComponent(current.id)}/${action}`, { method: 'POST', body: { reason } });
-    toast(`${action}: ${LABEL[current.status]}`);
+    const url = action === 'response-retry'
+      ? `/api/documents/${encodeURIComponent(current.id)}/response/retry`
+      : `/api/documents/${encodeURIComponent(current.id)}/${action}`;
+    current = await api(url, { method: 'POST', body: { reason } });
+    toast(action === 'response-retry' ? `Response: ${current.responseStatus || 'NONE'}` : `${action}: ${LABEL[current.status]}`);
     renderDrawer();
     if (state.view === 'cockpit') loadRows();
     // Follow a submission until the authority answers.
@@ -889,10 +903,6 @@ async function viewAdmin() {
       </div>
     </div>`;
 
-  // Users and ERP systems in the sidebar both open this page at their section.
-  const section = { users: 'usersSection', erp: 'erpSection' }[state.view];
-  if (section) document.getElementById(section)?.scrollIntoView({ block: 'start' });
-
   const showKey = (r) => {
     $('#keyOut').innerHTML = `<p style="margin-top:10px"><strong>API key for ${esc(r.id)}</strong> (shown once — store it in the source system now):<br><code class="mono">${esc(r.apiKey)}</code></p>`;
   };
@@ -971,17 +981,30 @@ function viewCompanies() {
   return Promise.resolve();
 }
 
-// SAP DRC page: the same DRC cards the dashboard shows (loadDrcCards).
+// SAP DRC page: the pushes that matched no document. Incoming documents have their own page.
 async function viewDrc() {
   freshMain();
   $('#main').innerHTML = `
-    <div class="page-head"><div><h1>SAP DRC</h1><p class="muted">Pushes that matched no document, and incoming documents delivered to us</p></div></div>`;
-  await loadDrcCards();
+    <div class="page-head"><div><h1>SAP DRC</h1><p class="muted">Pushes that matched no document</p></div></div>`;
+  await renderUnmatchedPushes();
+}
+
+// Incoming documents: invoices other companies sent to us through SAP Peppol.
+async function viewIncoming() {
+  freshMain();
+  $('#main').innerHTML = `
+    <div class="page-head">
+      <div><h1>Incoming documents</h1><p class="muted">Invoices other companies sent to us through SAP Peppol</p></div>
+      <div class="toolbar" style="margin:0"><button class="btn sm" id="incomingRefresh">Refresh</button></div>
+    </div>
+    <div class="card" id="incomingCard"><div id="incomingBody"><p class="muted">Loading…</p></div></div>`;
+  $('#incomingRefresh').addEventListener('click', () => renderIncoming().catch((e) => toast(e.message, true)));
+  await renderIncoming();
 }
 
 const VIEWS = {
   dashboard: viewDashboard, cockpit: viewCockpit, upload: viewUpload, audit: viewAudit, rules: viewRules,
-  companies: viewCompanies, drc: viewDrc,
+  companies: viewCompanies, drc: viewDrc, incoming: viewIncoming,
   // Users and ERP systems are sections of the administration page.
   admin: viewAdmin, users: viewAdmin, erp: viewAdmin,
 };

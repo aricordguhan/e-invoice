@@ -41,7 +41,10 @@ const VARIABLES = [
   'WORKER_INTERVAL_MS', 'RETRY_BASE_MS',
   ...Object.values(CONNECTOR_VARS).flatMap((p) => [`${p}_BASE_URL`, `${p}_CLIENT_ID`, `${p}_CLIENT_SECRET`]),
   'DRC_BASE_URL', 'DRC_TOKEN_URL', 'DRC_CLIENT_ID', 'DRC_CLIENT_SECRET',
-  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE', 'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_TOKEN', 'DRC_PUSH_SYSTEM_ID', 'DRC_PUSH_REPLY', 'DRC_PUSH_DEBUG', 'DRC_CATCH_ALL', 'DRC_UUID_MODE',
+  'DRC_COUNTRIES', 'DRC_SUBMIT_PATH', 'DRC_STATUS_PATH', 'DRC_SEND_AS', 'DRC_PROTOCOL', 'DRC_AUTH', 'DRC_CERT_FILE', 'DRC_KEY_FILE',
+  'DRC_PUSH_USER', 'DRC_PUSH_PASSWORD', 'DRC_PUSH_TOKEN', 'DRC_PUSH_SYSTEM_ID', 'DRC_PUSH_REPLY', 'DRC_PUSH_DEBUG', 'DRC_PUSH_MAX_BODY',
+  'DRC_CATCH_ALL', 'DRC_UUID_MODE', 'DRC_ENVELOPE',
+  'PEPPOL_SENDER_ID', 'PEPPOL_RECEIVER_ID',
 ];
 
 const DEFAULT_ENV_FILE = path.join(ROOT, '.env');
@@ -110,6 +113,33 @@ function loadConfig(options = {}) {
   const drcUuidMode = (vars.DRC_UUID_MODE || 'hash').toLowerCase();
   if (!DRC_UUID_MODES.includes(drcUuidMode)) throw new ConfigError('DRC_UUID_MODE must be "hash", "instance" or "omit"');
 
+  // What the outbound submit carries (see authority/drc.js and README):
+  //   auto  (default) SBDH only in SOAP mode, as before
+  //   sbdh  always wrap the UBL document in a Standard Business Document Header
+  //   none  never add an SBDH (SOAP mode still gets the SOAP envelope)
+  const DRC_ENVELOPES = ['auto', 'sbdh', 'none'];
+  const drcEnvelope = (vars.DRC_ENVELOPE || 'auto').toLowerCase();
+  if (!DRC_ENVELOPES.includes(drcEnvelope)) throw new ConfigError('DRC_ENVELOPE must be "auto", "sbdh" or "none"');
+
+  // Peppol participant IDs, ISO 6523 scheme followed by the value (e.g. 0235:1000619393).
+  // Optional: when set they are used in the SBDH and must agree with the document.
+  const participantId = (name) => {
+    const value = vars[name];
+    if (value === undefined) return null;
+    if (!/^\d{4}:[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) {
+      throw new ConfigError(`${name} must be a Peppol participant ID: a four-digit ISO 6523 scheme, a colon and the value (e.g. 0235:1000619393)`);
+    }
+    return value;
+  };
+  const peppolSenderId = participantId('PEPPOL_SENDER_ID');
+  const peppolReceiverId = participantId('PEPPOL_RECEIVER_ID');
+
+  // Largest push body accepted (express size syntax: 512kb, 5mb, 1048576).
+  const drcPushMaxBody = vars.DRC_PUSH_MAX_BODY || '5mb';
+  if (!/^\d+(?:\.\d+)?(?:b|kb|mb|gb)?$/i.test(drcPushMaxBody)) {
+    throw new ConfigError('DRC_PUSH_MAX_BODY must be a size such as 512kb, 5mb or 1048576');
+  }
+
   // Token in the push URL (/api/v1/drc/push/:token), for SAP pushes that send no Authorization header.
   // Long and random, like the other secrets. Optional list of the systemid values allowed with it.
   if (vars.DRC_PUSH_TOKEN !== undefined && vars.DRC_PUSH_TOKEN.length < MIN_SECRET_LENGTH) {
@@ -169,6 +199,8 @@ function loadConfig(options = {}) {
       retryBaseMs: intVar(vars, 'RETRY_BASE_MS', 2000),
     },
     connectors: Object.fromEntries(Object.entries(CONNECTOR_VARS).map(([k, prefix]) => [k, connector(prefix)])),
+    // Optional Peppol participant IDs used in the SBDH. null = derive from the document.
+    peppol: { senderId: peppolSenderId, receiverId: peppolReceiverId },
     drc: {
       baseUrl: vars.DRC_BASE_URL || null,
       tokenUrl: vars.DRC_TOKEN_URL || null,
@@ -190,7 +222,12 @@ function loadConfig(options = {}) {
       pushSystemIds: drcPushSystemIds,
       pushReply: drcPushReply,
       pushDebug: drcPushDebug,
+      pushMaxBody: drcPushMaxBody,
+      envelope: drcEnvelope,
       uuidMode: drcUuidMode,
+      // Also on the connector settings (createDrcConnector(config.drc)).
+      peppolSenderId,
+      peppolReceiverId,
       // Diagnostic catch-all for unhandled requests (see drc-catch.js). Off unless DRC_CATCH_ALL=1.
       catchAll: drcCatchAll,
     },

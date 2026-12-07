@@ -58,6 +58,17 @@ class DrcRejection extends DrcError {
   }
 }
 
+// The document cannot be put into a valid SBDH (missing or conflicting Peppol
+// participant IDs). It is not a transmission error: sending it again would fail
+// the same way, so the document is parked as VALIDATION_FAILED instead of retried.
+class DrcValidationError extends DrcError {
+  constructor(message, { field = null } = {}) {
+    super(message, { retryable: false });
+    this.validationFailed = true;
+    this.field = field;
+  }
+}
+
 const decodeXml = (s) => String(s)
   .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
   .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
@@ -137,16 +148,30 @@ function endpointIn(xml, partyTag) {
 }
 
 // Wraps a UBL Invoice / CreditNote in an SBDH, as SAP S/4HANA sends it to Peppol Exchange.
-function toSbdh(ublXml, { instanceId, createdAt }) {
+// senderId / receiverId are PEPPOL_SENDER_ID / PEPPOL_RECEIVER_ID: when set they override
+// the EndpointIDs in the document. If both are present and differ, the document would go
+// out as the wrong participant, so it is refused instead of sent (DrcValidationError).
+function toSbdh(ublXml, { instanceId, createdAt, senderId = null, receiverId = null }) {
   const body = String(ublXml).replace(/^\s*<\?xml[^>]*\?>\s*/, '');
   const root = /^<(Invoice|CreditNote)\b/.exec(body)?.[1];
-  if (!root) throw new DrcError('SOAP mode needs a UBL Invoice or CreditNote payload (set DRC_SEND_AS=payload)');
+  if (!root) throw new DrcValidationError('SBDH mode needs a UBL Invoice or CreditNote payload (set DRC_SEND_AS=payload and DRC_ENVELOPE=sbdh)');
   const ns = `urn:oasis:names:specification:ubl:schema:xsd:${root}-2`;
   const customization = /<cbc:CustomizationID>([^<]+)</.exec(body)?.[1] || '';
-  const sender = endpointIn(body, 'AccountingSupplierParty');
-  const receiver = endpointIn(body, 'AccountingCustomerParty');
-  if (!sender || !receiver) throw new DrcError('SOAP mode needs a seller and a buyer EndpointID (Peppol participant IDs) in the document');
+  const docSender = endpointIn(body, 'AccountingSupplierParty');
+  const docReceiver = endpointIn(body, 'AccountingCustomerParty');
+  const sender = senderId || docSender;
+  const receiver = receiverId || docReceiver;
+  if (!sender || !receiver) {
+    throw new DrcValidationError('SBDH mode needs a seller and a buyer Peppol participant ID: set PEPPOL_SENDER_ID and PEPPOL_RECEIVER_ID, or put both EndpointID values in the document', { field: !sender ? 'PEPPOL_SENDER_ID' : 'PEPPOL_RECEIVER_ID' });
+  }
+  if (senderId && docSender && senderId !== docSender) {
+    throw new DrcValidationError(`PEPPOL_SENDER_ID (${senderId}) does not match the document's seller EndpointID (${docSender}); the document was not sent`, { field: 'PEPPOL_SENDER_ID' });
+  }
+  if (receiverId && docReceiver && receiverId !== docReceiver) {
+    throw new DrcValidationError(`PEPPOL_RECEIVER_ID (${receiverId}) does not match the document's buyer EndpointID (${docReceiver}); the document was not sent`, { field: 'PEPPOL_RECEIVER_ID' });
+  }
   const x = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
   return `<sh:StandardBusinessDocument xmlns:sh="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader">
 <sh:StandardBusinessDocumentHeader>
 <sh:HeaderVersion>1.0</sh:HeaderVersion>
@@ -313,12 +338,28 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
 
     async submit({ country, payload, format, reference, doc }) {
       if (missing.length) notConfigured();
-      if (soap) {
+      const envelopeMode = settings.envelope || 'auto';
+      const withSbdh = envelopeMode === 'sbdh' || (envelopeMode === 'auto' && soap);
+      // DRC_ENVELOPE=sbdh also wraps a REST submit; SOAP always needs its SOAP
+      // envelope, but DRC_ENVELOPE=none sends the UBL document without an SBDH.
+      if (soap || withSbdh) {
+        if (format !== 'xml') throw new DrcValidationError('SBDH mode needs an XML payload (set DRC_SEND_AS=payload)');
         const instanceId = crypto.randomUUID().replace(/-/g, '').toUpperCase();
         const uuid = applyUuidMode(payload, settings.uuidMode || 'hash', instanceId);
-        const envelope = soapEnvelope(toSbdh(uuid.xml, { instanceId, createdAt: new Date(now()).toISOString().replace(/\.\d{3}Z$/, 'Z') }));
+        const inner = withSbdh
+          ? toSbdh(uuid.xml, {
+            instanceId,
+            createdAt: new Date(now()).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+            senderId: settings.peppolSenderId || null,
+            receiverId: settings.peppolReceiverId || null,
+          })
+          : uuid.xml;
+        const body = soap ? soapEnvelope(inner) : inner;
+        const headers = soap
+          ? { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: '""' }
+          : { 'Content-Type': 'application/xml' };
         try {
-          await logged('POST', settings.submitPath, { body: envelope, headers: { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: '""' } }, doc?.docNumber);
+          await logged('POST', settings.submitPath, { body, headers }, doc?.docNumber);
         } catch (e) {
           if (e instanceof DrcRejection) e.ticket = instanceId; // so a later push can be matched
           throw e;
@@ -366,4 +407,4 @@ function createDrcConnector(settings, { fetchImpl = globalThis.fetch, now = () =
   };
 }
 
-module.exports = { createDrcConnector, classify, pick, DrcError, DrcRejection, soapFault, toSbdh, applyUuidMode };
+module.exports = { createDrcConnector, classify, pick, DrcError, DrcRejection, DrcValidationError, soapFault, toSbdh, applyUuidMode };

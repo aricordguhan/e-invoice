@@ -346,9 +346,22 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     try {
       const { ticket, uuid } = await connector.submit({ country: row.country, payload: row.payload, format: row.payload_format, reference, doc });
       // uuid (SOAP mode): the DRC_UUID_MODE used and the cbc:UUID sent, kept with the document.
+      // response_status: the DRC answer to this submission still has to arrive (by push, or by polling).
       await setStatus(row, 'SUBMITTED', actor, 'SUBMITTED', { connector: authority.connectorName(row.country), ticket, attempt: attempts, ...(uuid && { uuid }) },
-        { submitted_at: now(), attempts, authority_response: JSON.stringify({ ticket, ...(uuid && { uuid }) }), next_poll_at: pollsFor(row.country) ? now() : null });
+        {
+          submitted_at: now(), attempts, authority_response: JSON.stringify({ ticket, ...(uuid && { uuid }) }),
+          next_poll_at: pollsFor(row.country) ? now() : null,
+          response_status: 'PENDING', response_received_at: null, response_error: null,
+        });
     } catch (e) {
+      if (e.validationFailed) {
+        // The document cannot be put into a valid SBDH (participant ID missing or
+        // conflicting with the configuration). Fix the data or the settings, then resubmit.
+        const messages = [{ severity: 'error', code: e.field || 'SBDH_PARTICIPANT', message: e.message, field: e.field || null }];
+        await setStatus(row, 'VALIDATION_FAILED', actor, 'VALIDATION_FAILED', { attempt: attempts, error: e.message, messages },
+          { attempts, next_poll_at: null, validation: JSON.stringify(messages), authority_response: JSON.stringify({ error: e.message }) });
+        return true;
+      }
       if (e.rejected) {
         // DRC refused the document (e.g. Schematron rules). The same document
         // would get the same answer, so no automatic retry: one message per rule.
@@ -377,11 +390,60 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     const response = JSON.stringify({ ticket, ...res.raw, messages: res.messages });
     if (res.state === 'ACCEPTED') {
       await setStatus(row, 'ACCEPTED', actor, 'ACCEPTED', { reference: res.reference, messages: res.messages },
-        { authority_ref: res.reference, authority_response: response, accepted_at: now(), next_poll_at: null });
+        { authority_ref: res.reference, authority_response: response, accepted_at: now(), next_poll_at: null, response_status: 'RECEIVED', response_received_at: now(), response_error: null });
     } else {
-      await setStatus(row, 'REJECTED', actor, 'REJECTED', { messages: res.messages }, { authority_response: response, next_poll_at: null });
+      await setStatus(row, 'REJECTED', actor, 'REJECTED', { messages: res.messages },
+        { authority_response: response, next_poll_at: null, response_status: 'RECEIVED', response_received_at: now(), response_error: null });
     }
     return res.state;
+  }
+
+  // Fetches the response for a submitted document again, without submitting it.
+  // Used by POST /api/documents/:id/response/retry (admin only). Never calls submit.
+  async function retryResponse(id, actor = 'system') {
+    const row = await getRow(id);
+    if (!row) throw new ActionError('Document not found', 404);
+    if (row.status !== 'SUBMITTED') throw new ActionError('Only a submitted document has a response to fetch', 409);
+    const connector = authority.connectorFor(row.country);
+    if (connector.supportsPolling === false) {
+      const message = 'This SAP DRC connector has no status endpoint (DRC_PROTOCOL=soap): the response can only arrive by push. Nothing was submitted.';
+      await db.prepare("UPDATE documents SET response_status = 'FAILED', response_error = ?, updated_at = ? WHERE id = ?").run(message, now(), id);
+      await recordResponseAttempt(id, { status: 'FAILED', action: 'RETRY_RESPONSE', error: message });
+      throw new ActionError(message, 409);
+    }
+    const { ticket } = parseJsonOr(row.authority_response);
+    if (!ticket) {
+      const message = 'No SAP DRC ticket is stored for this document, so there is nothing to fetch.';
+      await db.prepare("UPDATE documents SET response_status = 'FAILED', response_error = ?, updated_at = ? WHERE id = ?").run(message, now(), id);
+      await recordResponseAttempt(id, { status: 'FAILED', action: 'RETRY_RESPONSE', error: message });
+      throw new ActionError(message, 409);
+    }
+    try {
+      const res = await connector.status({ country: row.country, ticket });
+      if (res.state === 'PENDING') {
+        await db.prepare("UPDATE documents SET response_status = 'PENDING', response_error = NULL, updated_at = ? WHERE id = ?").run(now(), id);
+        await recordResponseAttempt(id, { status: 'PENDING', action: 'RETRY_RESPONSE' });
+        return { status: 'PENDING', authority: 'PENDING' };
+      }
+      const response = JSON.stringify({ ticket, ...res.raw, messages: res.messages });
+      if (res.state === 'ACCEPTED') {
+        await setStatus(row, 'ACCEPTED', actor, 'ACCEPTED', { reference: res.reference, messages: res.messages },
+          { authority_ref: res.reference, authority_response: response, accepted_at: now(), next_poll_at: null,
+            response_status: 'RECEIVED', response_received_at: now(), response_error: null });
+      } else {
+        await setStatus(row, 'REJECTED', actor, 'REJECTED', { messages: res.messages },
+          { authority_response: response, next_poll_at: null,
+            response_status: 'RECEIVED', response_received_at: now(), response_error: null });
+      }
+      await recordResponseAttempt(id, { status: 'RECEIVED', action: 'RETRY_RESPONSE' });
+      return { status: 'RECEIVED', authority: res.state };
+    } catch (e) {
+      if (e instanceof ActionError) throw e;
+      await db.prepare("UPDATE documents SET response_status = 'FAILED', response_error = ?, updated_at = ? WHERE id = ?")
+        .run(String(e.message).slice(0, 500), now(), id);
+      await recordResponseAttempt(id, { status: 'FAILED', action: 'RETRY_RESPONSE', error: String(e.message).slice(0, 500) });
+      throw e;
+    }
   }
 
   let running = false;
@@ -467,11 +529,17 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
       .map((h) => ({ ...h, details: h.details ? JSON.parse(h.details) : null }));
     const authorityResponse = row.authority_response ? JSON.parse(row.authority_response) : null;
     const verdict = ftaVerdict(row.authority_response);
+    const responseAttempts = await db.prepare('SELECT id, at, status, action, error FROM drc_response_attempts WHERE document_id = ? ORDER BY id DESC LIMIT 20').all(id);
     return {
       ...row,
       data: JSON.parse(row.data),
       validation: JSON.parse(row.validation),
       authority_response: authorityResponse,
+      // The delivery of DRC's response, separate from the authority's verdict (row.status).
+      responseStatus: row.response_status || 'NONE',
+      responseReceivedAt: row.response_received_at || null,
+      responseError: row.response_error || null,
+      responseAttempts,
       // The FTA's verdict and its rule messages (null until an MLS from 000773 arrives).
       fta: authorityResponse?.ftaMls ?? null,
       // Set once the FTA has decided: the UI disables the actions that would move the document back.
@@ -489,7 +557,7 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     if (EDITABLE.includes(row.status)) a.push('edit', 'revalidate', 'discard');
     if (EDITABLE.includes(row.status) && JSON.parse(row.validation).some((m) => m.fix)) a.push('apply-fixes');
     if (['READY', 'ERROR'].includes(row.status)) a.push('submit');
-    if (row.status === 'SUBMITTED') a.push('refresh');
+    if (row.status === 'SUBMITTED') a.push('refresh', 'response-retry');
     if (row.status === 'ACCEPTED' && pack?.cancelWindowHours && (Date.now() - Date.parse(row.accepted_at)) / 3600000 <= pack.cancelWindowHours) a.push('cancel');
     return a;
   }
@@ -529,27 +597,46 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
   // and history updated. Re-sent copies of a push are stored with duplicate_of set and
   // change nothing else. Pushes still being processed are tracked; drcIdle() waits for them.
 
-  // sha256 over Action, DocumentType, DocumentId, DocumentName and the decoded content.
-  function pushDedupeKey(info) {
-    return crypto.createHash('sha256')
-      .update([info.action, info.documentType, info.documentId, info.documentName, info.content].map((v) => v ?? '').join('\u0001'))
-      .digest('hex');
+  // sha256 over the SAP message ID when the push has one, else over the raw body.
+  // 64 hex characters, so it fits the indexed column on both databases.
+  function pushDedupeKey(info, body) {
+    const source = info.sapMessageId ? `sap:${info.sapMessageId}` : `body:${body}`;
+    return crypto.createHash('sha256').update(String(source)).digest('hex');
   }
+  // A re-sent copy gets its own key, so the UNIQUE index on dedupe_key still holds.
+  const duplicateKey = () => crypto.createHash('sha256').update(`duplicate:${now()}:${crypto.randomUUID()}`).digest('hex');
+  const isDuplicateError = (e) => /UNIQUE constraint failed|ER_DUP_ENTRY|Duplicate entry/i.test(e.message || '');
 
   // Returns { id, duplicateOf, kind, action, documentType, documentId, documentName }.
   // systemid, partnerid and length come from the request (null when absent).
   async function storeDrcPush({ body, contentType, systemId = null, partnerId = null }) {
-    const info = readPush(body);
-    const dedupeKey = pushDedupeKey(info);
-    const first = await db.prepare('SELECT id FROM drc_pushes WHERE dedupe_key = ? ORDER BY id LIMIT 1').get(dedupeKey);
-    const duplicateOf = first ? Number(first.id) : null;
-    const length = Buffer.byteLength(body, 'utf8');
-    const res = await db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id, systemid, partnerid, length, dedupe_key, duplicate_of, kind, decoded_content, document_name, action) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(now(), contentType, body, null, systemId, partnerId, length, dedupeKey, duplicateOf, info.kind, info.content, info.documentName, info.action);
-    return {
-      id: Number(res.lastInsertRowid), duplicateOf, kind: info.kind, action: info.action,
-      documentType: info.documentType, documentId: info.documentId, documentName: info.documentName,
-    };
+    return withTransaction(db, async () => {
+      const info = readPush(body);
+      const baseKey = pushDedupeKey(info, body);
+      const first = await db.prepare('SELECT id FROM drc_pushes WHERE dedupe_key = ? ORDER BY id LIMIT 1').get(baseKey);
+      let duplicateOf = first ? Number(first.id) : null;
+      let dedupeKey = duplicateOf ? duplicateKey() : baseKey;
+      const length = Buffer.byteLength(body, 'utf8');
+      const insert = (key) => db.prepare('INSERT INTO drc_pushes (received_at, content_type, body, document_id, systemid, partnerid, length, dedupe_key, duplicate_of, kind, decoded_content, document_name, action, sap_message_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(now(), contentType, body, null, systemId, partnerId, length, key, duplicateOf, info.kind, info.content, info.documentName, info.action, info.sapMessageId);
+      let res;
+      try {
+        res = await insert(dedupeKey);
+      } catch (e) {
+        if (!isDuplicateError(e)) throw e;
+        // Another process stored the same message between the SELECT and the INSERT.
+        const winner = await db.prepare('SELECT id FROM drc_pushes WHERE dedupe_key = ? ORDER BY id LIMIT 1').get(baseKey);
+        if (!winner) throw e;
+        duplicateOf = Number(winner.id);
+        dedupeKey = duplicateKey();
+        res = await insert(dedupeKey);
+      }
+      return {
+        id: Number(res.lastInsertRowid), duplicateOf, kind: info.kind, action: info.action,
+        documentType: info.documentType, documentId: info.documentId, documentName: info.documentName,
+        sapMessageId: info.sapMessageId,
+      };
+    });
   }
 
   const inFlight = new Set();
@@ -588,63 +675,115 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
     return rows.some((r) => documentName === null || parseJsonOr(r.details).documentName === documentName);
   }
 
-  // Matches a push to one of our documents: DocumentId = docNumber first, then
-  // DocumentName = the ticket we got on submit (SOAP mode: the SBDH InstanceIdentifier).
-  async function matchDocument({ documentId, documentName }) {
-    if (documentId) {
-      const byNumber = await db.prepare('SELECT * FROM documents WHERE doc_number = ? ORDER BY created_at DESC LIMIT 1').get(documentId);
-      if (byNumber) return byNumber;
+  // Matches a push to one of our documents. Correlation order (README):
+  //   1. INVOICE_UUID      cbc:UUID of the invoice the message is about
+  //   2. INSTANCE_ID       SBDH InstanceIdentifier / DocumentName = the ticket from submit
+  //   3. AUTHORITY_REF     the SAP document/message ID returned on submit
+  //   4. DOC_NUMBER_TIN    invoice number + the sender's (supplier's) TIN
+  //   5. DOC_NUMBER        invoice number alone (kept for receipts that carry no TIN)
+  // Returns { doc, matchKey }; matchKey is stored on the push.
+  async function matchDocument(info) {
+    if (info.invoiceUuid) {
+      const uuid = info.invoiceUuid;
+      const byUuid = await db.prepare("SELECT * FROM documents WHERE payload LIKE ? OR authority_response LIKE ? ORDER BY updated_at DESC LIMIT 1")
+        .get(`%<cbc:UUID>${uuid}</cbc:UUID>%`, `%"value":"${uuid}"%`);
+      if (byUuid) return { doc: byUuid, matchKey: 'INVOICE_UUID' };
     }
-    if (documentName && /^[A-Za-z0-9-]+$/.test(documentName)) {
-      return (await db.prepare('SELECT * FROM documents WHERE authority_response LIKE ? ORDER BY updated_at DESC LIMIT 1')
-        .get(`%"ticket":"${documentName}"%`)) || null;
+    if (info.instanceId && /^[A-Za-z0-9-]+$/.test(info.instanceId)) {
+      const byInstance = await db.prepare('SELECT * FROM documents WHERE authority_response LIKE ? ORDER BY updated_at DESC LIMIT 1')
+        .get(`%"ticket":"${info.instanceId}"%`);
+      if (byInstance) return { doc: byInstance, matchKey: 'INSTANCE_ID' };
     }
-    return null;
+    if (info.documentId) {
+      const byRef = await db.prepare('SELECT * FROM documents WHERE authority_ref = ? ORDER BY updated_at DESC LIMIT 1').get(info.documentId);
+      if (byRef) return { doc: byRef, matchKey: 'AUTHORITY_REF' };
+    }
+    if (info.documentId && info.supplierTin) {
+      // OrganizationId / EndpointID is scheme:value (0235:<TRN>); documents keep the bare TIN.
+      const tin = String(info.supplierTin).replace(/^\d{4}:/, '');
+      const byNumberTin = await db.prepare('SELECT * FROM documents WHERE doc_number = ? AND seller_tax_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(info.documentId, tin);
+      if (byNumberTin) return { doc: byNumberTin, matchKey: 'DOC_NUMBER_TIN' };
+    }
+    if (info.documentId) {
+      const byNumber = await db.prepare('SELECT * FROM documents WHERE doc_number = ? ORDER BY created_at DESC LIMIT 1').get(info.documentId);
+      if (byNumber) return { doc: byNumber, matchKey: 'DOC_NUMBER' };
+    }
+    return { doc: null, matchKey: null };
+  }
+
+  // One row per response-delivery attempt (never a submission). Used by the
+  // retry endpoint and when a push matches a document.
+  async function recordResponseAttempt(documentId, { status, action = null, error = null }) {
+    await db.prepare('INSERT INTO drc_response_attempts (document_id, at, status, action, error) VALUES (?,?,?,?,?)')
+      .run(documentId, now(), status, action, error);
   }
 
   async function processPush(pushId, { body }) {
-    const dup = await db.prepare('SELECT duplicate_of FROM drc_pushes WHERE id = ?').get(pushId);
-    if (dup?.duplicate_of) return { id: pushId, documentId: null, result: 'duplicate' };
-    const info = readPush(body);
-    if (info.kind === 'UNKNOWN') {
-      console.warn(`[drc push] unknown Action/DocumentType (action=${info.action || '-'} documentType=${info.documentType || '-'}): stored, no change made`);
-    }
-    if (info.kind === 'INCOMING_INVOICE') return processIncoming(pushId, info);
-
-    const doc = await matchDocument(info);
-    await db.prepare('UPDATE drc_pushes SET document_id = ? WHERE id = ?').run(doc ? doc.id : null, pushId);
-    if (!doc) return { id: pushId, documentId: null, result: 'unmatched' };
-    const base = { pushId, action: info.action, documentName: info.documentName };
-
-    if (info.kind === 'DELIVERY_RECEIPT') {
-      if (!(await hasEvent(doc.id, 'DELIVERED_TO_BUYER_AP'))) await audit(doc.id, 'sap-drc', 'DELIVERED_TO_BUYER_AP', doc.status, doc.status, { ...base, from: 'C3' });
-    } else if (info.kind === 'TDD_RECEIPT') {
-      if (!(await hasEvent(doc.id, 'TDD_SENT_TO_FTA', info.documentName))) await audit(doc.id, 'sap-drc', 'TDD_SENT_TO_FTA', doc.status, doc.status, { ...base, from: 'C5' });
-    } else if (info.kind === 'BUYER_MLS') {
-      // The buyer's access point: it never changes the status, and never overrides the FTA.
-      const mls = parseMls(info.content);
-      const event = { AB: 'BUYER_AP_RECEIVED', AP: 'BUYER_AP_CONFIRMED', RE: 'BUYER_AP_REJECTED' }[mls.responseCode] || 'BUYER_AP_MLS';
-      const details = mlsDetails(info, base, mls, 'Buyer AP: ');
-      await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify({ ...parseJsonOr(doc.authority_response), buyerMls: { ...details, receivedAt: now() } }), now(), doc.id);
-      await audit(doc.id, 'sap-drc', event, doc.status, doc.status, details);
-    } else if (info.kind === 'FTA_MLS') {
-      await processFtaVerdict(doc, info, base);
-    } else if (info.kind === 'ERROR') {
-      // Errors from DRC. After the FTA verdict the verdict stands: the error is only recorded.
-      if (ftaVerdict(doc.authority_response)) {
-        await audit(doc.id, 'sap-drc', 'DRC_ERROR_AFTER_FTA', doc.status, doc.status, { ...base, content: info.content.replace(/\s+/g, ' ').slice(0, 600) });
-      } else {
-        const errorTexts = [...info.content.matchAll(/<message>([\s\S]*?)<\/message>/g)].map((m) => m[1].trim());
-        const errorCode = localText('ErrorCode', info.content);
-        const messages = (errorTexts.length ? errorTexts : [localText('ErrorText', info.content) || `SAP DRC reported ${info.action || 'an error'}`])
-          .map((m) => ({ severity: 'error', code: (/\[([^\]]+)\]/.exec(m) || [])[1] || errorCode || info.action || 'DRC', message: m }));
-        await setStatus(doc, 'REJECTED', 'sap-drc', 'REJECTED', { ...base, messages }, { next_poll_at: null, authority_response: JSON.stringify({ ...parseJsonOr(doc.authority_response), drcError: { pushId, action: info.action, receivedAt: now() } }) });
+    // The push link, the response-delivery status and the document update are one
+    // transaction: a crash cannot leave the push linked but the response marked
+    // received (or the other way round).
+    return withTransaction(db, async () => {
+      const dup = await db.prepare('SELECT duplicate_of FROM drc_pushes WHERE id = ?').get(pushId);
+      if (dup?.duplicate_of) return { id: pushId, documentId: null, result: 'duplicate' };
+      const info = readPush(body);
+      if (info.kind === 'UNKNOWN') {
+        console.warn(`[drc push] unknown Action/DocumentType (action=${info.action || '-'} documentType=${info.documentType || '-'}): stored, no change made`);
       }
-    } else {
-      await audit(doc.id, 'sap-drc', 'DRC_PUSH_RECEIVED', doc.status, doc.status, { ...base, documentType: info.documentType, contentType: null });
-    }
-    return { id: pushId, documentId: doc.id, result: 'matched' };
+      if (info.kind === 'INCOMING_INVOICE') return processIncoming(pushId, info);
+
+      const { doc, matchKey } = await matchDocument(info);
+      if (!doc) {
+        await db.prepare('UPDATE drc_pushes SET document_id = NULL, match_key = NULL WHERE id = ?').run(pushId);
+        return { id: pushId, documentId: null, result: 'unmatched' };
+      }
+      const base = { pushId, action: info.action, documentName: info.documentName, matchKey };
+      await db.prepare('UPDATE drc_pushes SET document_id = ?, match_key = ? WHERE id = ?').run(doc.id, matchKey, pushId);
+      // The delivery of the response is separate from the authority's verdict.
+      await db.prepare("UPDATE documents SET response_status = 'RECEIVED', response_received_at = ?, response_error = NULL, updated_at = ? WHERE id = ?")
+        .run(now(), now(), doc.id);
+      await recordResponseAttempt(doc.id, { status: 'RECEIVED', action: info.action });
+
+      try {
+        if (info.kind === 'DELIVERY_RECEIPT') {
+          if (!(await hasEvent(doc.id, 'DELIVERED_TO_BUYER_AP'))) await audit(doc.id, 'sap-drc', 'DELIVERED_TO_BUYER_AP', doc.status, doc.status, { ...base, from: 'C3' });
+        } else if (info.kind === 'TDD_RECEIPT') {
+          if (!(await hasEvent(doc.id, 'TDD_SENT_TO_FTA', info.documentName))) await audit(doc.id, 'sap-drc', 'TDD_SENT_TO_FTA', doc.status, doc.status, { ...base, from: 'C5' });
+        } else if (info.kind === 'BUYER_MLS') {
+          // The buyer's access point: it never changes the status, and never overrides the FTA.
+          const mls = parseMls(info.content);
+          const event = { AB: 'BUYER_AP_RECEIVED', AP: 'BUYER_AP_CONFIRMED', RE: 'BUYER_AP_REJECTED' }[mls.responseCode] || 'BUYER_AP_MLS';
+          const details = mlsDetails(info, base, mls, 'Buyer AP: ');
+          await db.prepare('UPDATE documents SET authority_response = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify({ ...parseJsonOr(doc.authority_response), buyerMls: { ...details, receivedAt: now() } }), now(), doc.id);
+          await audit(doc.id, 'sap-drc', event, doc.status, doc.status, details);
+        } else if (info.kind === 'FTA_MLS') {
+          await processFtaVerdict(doc, info, base);
+        } else if (info.kind === 'ERROR') {
+          // Errors from DRC. After the FTA verdict the verdict stands: the error is only recorded.
+          if (ftaVerdict(doc.authority_response)) {
+            await audit(doc.id, 'sap-drc', 'DRC_ERROR_AFTER_FTA', doc.status, doc.status, { ...base, content: info.content.replace(/\s+/g, ' ').slice(0, 600) });
+          } else {
+            const errorTexts = [...info.content.matchAll(/<message>([\s\S]*?)<\/message>/g)].map((m) => m[1].trim());
+            const errorCode = localText('ErrorCode', info.content);
+            const messages = (errorTexts.length ? errorTexts : [localText('ErrorText', info.content) || `SAP DRC reported ${info.action || 'an error'}`])
+              .map((m) => ({ severity: 'error', code: (/\[([^\]]+)\]/.exec(m) || [])[1] || errorCode || info.action || 'DRC', message: m }));
+            await setStatus(doc, 'REJECTED', 'sap-drc', 'REJECTED', { ...base, messages }, { next_poll_at: null, authority_response: JSON.stringify({ ...parseJsonOr(doc.authority_response), drcError: { pushId, action: info.action, receivedAt: now() } }) });
+          }
+        } else {
+          await audit(doc.id, 'sap-drc', 'DRC_PUSH_RECEIVED', doc.status, doc.status, { ...base, documentType: info.documentType, contentType: null });
+        }
+      } catch (e) {
+        // The push arrived but could not be applied: keep it, mark the response as
+        // failed (so the cockpit offers a retry) and answer SAP with success anyway.
+        await db.prepare("UPDATE documents SET response_status = 'FAILED', response_error = ?, updated_at = ? WHERE id = ?")
+          .run(String(e.message).slice(0, 500), now(), doc.id);
+        await recordResponseAttempt(doc.id, { status: 'FAILED', action: info.action, error: String(e.message).slice(0, 500) });
+        console.error(`[drc push] could not process the message (raw body kept): ${e.message}`);
+        return { id: pushId, documentId: doc.id, result: 'error', error: e.message };
+      }
+      return { id: pushId, documentId: doc.id, result: 'matched' };
+    });
   }
 
   // The details written with a history event for an MLS (FTA or buyer access point):
@@ -838,9 +977,9 @@ function createService(db, { authority, retryBaseMs = 2000 }) {
 
   return {
     ingest, ingestCsv, ingestXml, update, applyFixes, revalidate, submit, discard, cancel, refresh,
-    list, get, dashboard, auditLog, tick, kick, submitOne, pollOne, startWorker, audit,
+    list, get, dashboard, auditLog, tick, kick, submitOne, pollOne, retryResponse, startWorker, audit,
     storeDrcPush, processDrcPush, recordDrcPush, drcIdle, listDrcPushes, drcPushContent, drcPushFile, attachmentsFor, docNumberOf,
-    unmatchedPushes, listIncoming, incomingXml, reparsePushes,
+    unmatchedPushes, listIncoming, incomingXml, reparsePushes, recordResponseAttempt,
   };
 }
 

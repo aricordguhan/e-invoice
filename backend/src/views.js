@@ -220,8 +220,25 @@ function readPush(body) {
     sender: (/<(?:[\w.-]+:)?SenderParty\b[^>]*>[\s\S]*?<(?:[\w.-]+:)?EndpointID[^>]*>([^<]*)</.exec(content) || [])[1] || '',
     receiptFrom: (/<(?:[\w.-]+:)?Receipt[\s>][\s\S]*?<(?:[\w.-]+:)?From>([^<]*)<\/(?:[\w.-]+:)?From>/.exec(content) || [])[1] || null,
   };
+  // Correlation keys, in the order matchDocument tries them (see service.js):
+  //   invoiceUuid   cbc:UUID of the invoice the message is about, when the content carries it
+  //   instanceId    SBDH InstanceIdentifier (SAP also puts it in DocumentName)
+  //   organizationId / supplierTin  the sender's Peppol participant (0235:<TRN>)
+  //   sapMessageId  the ID SAP gave the push, when present (else the body hash dedupes)
+  info.invoiceUuid = localText('UUID', content) || null;
+  info.instanceId = localText('InstanceIdentifier', content) || documentName || null;
+  info.organizationId = localText('OrganizationId', xml) || localText('AltPartnerId', xml) || null;
+  info.supplierTin = info.organizationId || supplierTinOf(content);
+  info.sapMessageId = localText('MessageId', xml) || localText('MessageID', xml) || null;
   info.kind = classifyPush(info);
   return info;
+}
+
+// The seller's tax ID / endpoint in a UBL invoice: AccountingSupplierParty's
+// PartyTaxScheme CompanyID, or its EndpointID when no CompanyID is present.
+function supplierTinOf(xml) {
+  const party = localBlocks('AccountingSupplierParty', xml)[0] || '';
+  return localText('CompanyID', party) || localText('EndpointID', party) || null;
 }
 
 // Kind of a push: from the action and document type first, then from the content.

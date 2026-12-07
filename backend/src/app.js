@@ -51,7 +51,11 @@ function drcResponseXml({ status = 'SUCCESS', code = '', description = '' } = {}
 //   envelope   HTTP 200, text/xml, an empty SOAP envelope: <soap:Body/>
 //   empty      HTTP 200 with no body
 function sendDrcReply(res, body, mode, outcome = { status: 'SUCCESS' }) {
+  if (outcome.duplicate) res.setHeader('X-DRC-Duplicate', 'true');
   if (mode === 'empty') return res.status(200).end();
+  // A raw (non-SOAP) caller gets JSON; a SOAP envelope keeps the configured
+  // DcpPushServiceResponse shape, so SAP never sees an unexpected reply.
+  if (outcome.duplicate && !/Envelope/.test(body)) return res.json({ ok: true, duplicate: true });
   if (mode === 'response') {
     // Set by hand so the header is exactly "text/xml; charset=UTF-8" (express would rewrite the charset).
     res.status(200);
@@ -61,7 +65,7 @@ function sendDrcReply(res, body, mode, outcome = { status: 'SUCCESS' }) {
   if (mode === 'envelope') {
     return res.status(200).type('text/xml').send('<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body/></soap:Envelope>');
   }
-  if (!/Envelope/.test(body)) return res.json({ ok: true });
+  if (!/Envelope/.test(body)) return res.json({ ok: true, ...(outcome.duplicate ? { duplicate: true } : {}) });
   if (mode === 'soap-full') {
     return res.status(200).type('text/xml; charset=utf-8').send('<?xml version="1.0" encoding="utf-8"?>'
       + '<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/"><soap-env:Header/><soap-env:Body>'
@@ -114,7 +118,8 @@ function createApp({ db, config }) {
   // Any method. Every request is logged ("[drc push-in]", see drc-push-in.js) before it is
   // answered. GET/HEAD with "X-CSRF-Token: fetch" is the S/4-style handshake: 200 without auth.
   // Registered before the JSON/XML parsers so the body is kept exactly as sent.
-  const drcPushBody = express.text({ type: () => true, limit: '25mb' });
+  const drcPushBody = express.text({ type: () => true, limit: config.drc.pushMaxBody || '5mb' });
+  let pushUnconfiguredWarned = false;
   const drcPush = async (req, res) => {
     const { pushUser, pushPassword, pushToken, pushSystemIds } = config.drc || {};
     const handshake = ['GET', 'HEAD'].includes(req.method) && String(req.get('x-csrf-token') || '').toLowerCase() === 'fetch';
@@ -130,7 +135,14 @@ function createApp({ db, config }) {
     logPushIn(console.log, req, { info: basic.info, result, reason, debug: config.drc.pushDebug });
 
     if (handshake) return res.set('x-csrf-token', 'dummy').status(200).end();
-    if (result === 503) return res.status(503).json({ error: 'DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD, or DRC_PUSH_TOKEN' });
+    if (result === 503) {
+      // One warning per process: a broken deployment should not flood the log.
+      if (!pushUnconfiguredWarned) {
+        pushUnconfiguredWarned = true;
+        console.warn('[drc push] refusing pushes: set DRC_PUSH_USER and DRC_PUSH_PASSWORD, or DRC_PUSH_TOKEN');
+      }
+      return res.status(503).json({ error: 'DRC push is not configured: set DRC_PUSH_USER and DRC_PUSH_PASSWORD, or DRC_PUSH_TOKEN' });
+    }
     if (result === 401) { res.set('WWW-Authenticate', 'Basic realm="drc-push"'); return res.status(401).json({ error: 'Unauthorized' }); }
     console.log(`[drc push-in]   accepted by: ${basic.ok ? 'basic auth' : 'token'}`);
     const body = typeof req.body === 'string' ? req.body : '';
@@ -164,6 +176,7 @@ function createApp({ db, config }) {
       }
     }
     summary.status = outcome.status;
+    if (stored !== null && stored.duplicateOf !== null) outcome = { ...outcome, duplicate: true };
     sendDrcReply(res, body, reply, outcome);
     if (stored === null) {
       console.log(pushSummary({ ...summary, result: 'not-stored' }));
@@ -192,6 +205,13 @@ function createApp({ db, config }) {
   const drcPushRoute = (req, res, next) => drcPush(req, res).catch(next);
   app.all('/api/v1/drc/push', drcPushBody, drcPushRoute);
   app.all('/api/v1/drc/push/:token', drcPushBody, drcPushRoute);
+  // A body the parser rejects (too large, broken encoding) is a 400, never a 500.
+  app.use('/api/v1/drc/push', (err, req, res, next) => {
+    if (!err) return next();
+    const tooLarge = err.type === 'entity.too.large' || err.status === 413;
+    console.warn(`[drc push-in] rejected ${req.method} ${req.originalUrl?.replace(/^(\/api\/v1\/drc\/push)\/[^?]*/, '$1/<redacted>')}: ${tooLarge ? 'body too large' : err.message}`);
+    res.status(400).json({ error: tooLarge ? 'The push body is larger than DRC_PUSH_MAX_BODY' : 'The push body could not be read' });
+  });
 
   app.use(express.json({ limit: '25mb' }));
   app.use(express.text({ type: ['text/csv', 'text/plain', 'application/xml', 'text/xml'], limit: '25mb' }));  app.use((req, res, next) => {
@@ -389,6 +409,11 @@ function createApp({ db, config }) {
     const fn = ACTIONS[req.params.action];
     if (!fn) throw new ActionError('Unknown action', 404);
     await fn(req.params.id, req.user.username, req.body || {});
+    return svc.get(req.params.id);
+  }));
+  // Only re-fetches/polls the response. Never submits the invoice again.
+  app.post('/api/documents/:id/response/retry', admin, wrap(async (req) => {
+    await svc.retryResponse(req.params.id, req.user.username);
     return svc.get(req.params.id);
   }));
   app.post('/api/documents-bulk', operator, wrap(async (req) => {

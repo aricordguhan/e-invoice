@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS documents (
   accepted_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   next_poll_at TEXT,
+  -- Delivery of SAP DRC's response (separate from the authority's verdict):
+  -- NONE (not sent), PENDING (waiting), RECEIVED, FAILED.
+  response_status TEXT NOT NULL DEFAULT 'NONE',
+  response_received_at TEXT,
+  response_error TEXT,
   ingest_channel TEXT NOT NULL,
   batch_id TEXT,
   created_at TEXT NOT NULL,
@@ -127,6 +132,18 @@ CREATE TABLE IF NOT EXISTS drc_catch (
   body TEXT NOT NULL
 );
 
+-- One row per attempt to deliver / fetch SAP DRC's response for a document.
+-- status: PENDING (still waiting), RECEIVED, FAILED. Never a submission attempt.
+CREATE TABLE IF NOT EXISTS drc_response_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  document_id TEXT NOT NULL,
+  at TEXT NOT NULL,
+  status TEXT NOT NULL,
+  action TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_response_doc ON drc_response_attempts(document_id);
+
 -- The audit trail is append-only.
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
@@ -187,6 +204,9 @@ const MYSQL_TABLES = [
     accepted_at VARCHAR(40),
     attempts INT NOT NULL DEFAULT 0,
     next_poll_at VARCHAR(40),
+    response_status VARCHAR(16) NOT NULL DEFAULT 'NONE',
+    response_received_at VARCHAR(40),
+    response_error LONGTEXT,
     ingest_channel VARCHAR(32) NOT NULL,
     batch_id VARCHAR(40),
     created_at VARCHAR(40) NOT NULL,
@@ -255,6 +275,15 @@ const MYSQL_TABLES = [
     document_id VARCHAR(40),
     KEY idx_push_doc (document_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  `CREATE TABLE IF NOT EXISTS drc_response_attempts (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    document_id VARCHAR(40) NOT NULL,
+    at VARCHAR(40) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    action VARCHAR(80),
+    error LONGTEXT,
+    KEY idx_response_doc (document_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 ];
 const MYSQL_TRIGGERS = {
   audit_no_update: "CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit_log FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit_log is append-only'",
@@ -304,11 +333,21 @@ function openDb(file) {
   for (const [name, def] of SOURCE_SYSTEM_COLUMNS) {
     if (!have.has(name)) db.exec(`ALTER TABLE source_systems ADD COLUMN ${name} ${def}`);
   }
+  const haveDoc = new Set(db.prepare('PRAGMA table_info(documents)').all().map((c) => c.name));
+  for (const [name, def] of DOCUMENT_COLUMNS) {
+    if (!haveDoc.has(name)) db.exec(`ALTER TABLE documents ADD COLUMN ${name} ${def}`);
+  }
   const havePush = new Set(db.prepare('PRAGMA table_info(drc_pushes)').all().map((c) => c.name));
   for (const [name, def] of DRC_PUSH_COLUMNS) {
     if (!havePush.has(name)) db.exec(`ALTER TABLE drc_pushes ADD COLUMN ${name} ${def}`);
   }
-  for (const sql of DRC_PUSH_INDEXES) db.exec(sql);
+  for (const sql of DRC_PUSH_INDEXES) {
+    try { db.exec(sql); } catch (e) {
+      // An old database may already hold re-sent copies with the same key. Keep the
+      // app working (the insert-time check still dedupes) and say how to fix it.
+      console.warn(`[db] could not create a unique push dedupe index: ${e.message}. Re-sent copies already stored may share a key; they can be removed once the pushes are no longer needed.`);
+    }
+  }
   const haveUser = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
   for (const [name, def] of USER_COLUMNS) {
     if (!haveUser.has(name)) db.exec(`ALTER TABLE users ADD COLUMN ${name} ${def}`);
@@ -323,7 +362,7 @@ const DRC_PUSH_COLUMNS = [
   ['systemid', 'TEXT'],
   ['partnerid', 'TEXT'],
   ['length', 'INTEGER'],
-  // Idempotency: sha256 of Action, DocumentType, DocumentId, DocumentName and the decoded content.
+  // Idempotency: the SAP message ID when the push has one, else sha256 of the body.
   ['dedupe_key', 'TEXT'],
   // The first push with the same dedupe_key (set on re-sent copies; they change nothing).
   ['duplicate_of', 'INTEGER'],
@@ -332,6 +371,10 @@ const DRC_PUSH_COLUMNS = [
   ['decoded_content', 'TEXT'],
   ['document_name', 'TEXT'],
   ['action', 'TEXT'],
+  // How the push was matched: INVOICE_UUID, INSTANCE_ID, AUTHORITY_REF, DOC_NUMBER, DOC_NUMBER_TIN.
+  ['match_key', 'TEXT'],
+  // SAP message ID, when the push envelope carries one.
+  ['sap_message_id', 'TEXT'],
 ];
 const MYSQL_DRC_PUSH_COLUMNS = [
   ['systemid', 'VARCHAR(255) NULL'],
@@ -343,10 +386,33 @@ const MYSQL_DRC_PUSH_COLUMNS = [
   ['decoded_content', 'LONGTEXT NULL'],
   ['document_name', 'VARCHAR(255) NULL'],
   ['action', 'VARCHAR(80) NULL'],
+  ['match_key', 'VARCHAR(40) NULL'],
+  ['sap_message_id', 'VARCHAR(255) NULL'],
 ];
 // Indexes created after their columns exist (SQLite: idempotent; MySQL: ignored when present).
-const DRC_PUSH_INDEXES = ['CREATE INDEX IF NOT EXISTS idx_push_dedupe ON drc_pushes(dedupe_key)'];
-const MYSQL_DRC_PUSH_INDEXES = ['CREATE INDEX idx_push_dedupe ON drc_pushes (dedupe_key)', 'CREATE INDEX idx_push_name ON drc_pushes (document_name)'];
+// dedupe_key is UNIQUE: a concurrent re-send cannot create two originals. Re-sent copies get
+// their own key (see storeDrcPush), so the constraint never blocks a legitimate copy.
+const DRC_PUSH_INDEXES = [
+  'CREATE UNIQUE INDEX IF NOT EXISTS uq_push_dedupe ON drc_pushes(dedupe_key)',
+  'CREATE INDEX IF NOT EXISTS idx_push_name ON drc_pushes(document_name)',
+];
+const MYSQL_DRC_PUSH_INDEXES = [
+  'CREATE UNIQUE INDEX uq_push_dedupe ON drc_pushes (dedupe_key)',
+  'CREATE INDEX idx_push_name ON drc_pushes (document_name)',
+];
+
+// Columns added to documents after the first release (response delivery tracking).
+const DOCUMENT_COLUMNS = [
+  ['response_status', "TEXT NOT NULL DEFAULT 'NONE'"],
+  ['response_received_at', 'TEXT'],
+  ['response_error', 'TEXT'],
+];
+const MYSQL_DOCUMENT_COLUMNS = [
+  ['response_status', "VARCHAR(16) NOT NULL DEFAULT 'NONE'"],
+  ['response_received_at', 'VARCHAR(40) NULL'],
+  ['response_error', 'LONGTEXT NULL'],
+];
+
 
 // Columns added to users after the first release. Existing databases get them
 // by migration; new ones get them the same way, right after the table exists.
@@ -424,12 +490,19 @@ async function openMysql(settings, { log = console.log } = {}) {
   for (const [name, def] of MYSQL_USER_COLUMNS) {
     if (!haveUser.has(name)) await query(`ALTER TABLE users ADD COLUMN ${name} ${def}`);
   }
+  const haveDoc = new Set((await query("SELECT COLUMN_NAME AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'documents'")).map((r) => r.n));
+  for (const [name, def] of MYSQL_DOCUMENT_COLUMNS) {
+    if (!haveDoc.has(name)) await query(`ALTER TABLE documents ADD COLUMN ${name} ${def}`);
+  }
   const havePush = new Set((await query("SELECT COLUMN_NAME AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'drc_pushes'")).map((r) => r.n));
   for (const [name, def] of MYSQL_DRC_PUSH_COLUMNS) {
     if (!havePush.has(name)) await query(`ALTER TABLE drc_pushes ADD COLUMN ${name} ${def}`);
   }
   for (const sql of MYSQL_DRC_PUSH_INDEXES) {
-    try { await query(sql); } catch (e) { if (e.code !== 'ER_DUP_KEYNAME') throw e; }
+    try { await query(sql); } catch (e) {
+      if (e.code === 'ER_DUP_KEYNAME') continue;
+      log(`[setup] could not create the push dedupe index (${e.code || e.message}); pushes are still deduplicated in the app`);
+    }
   }
   const have = new Set((await query('SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()')).map((r) => r.n));
   for (const [name, sql] of Object.entries(MYSQL_TRIGGERS)) {
