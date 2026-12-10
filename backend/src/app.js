@@ -12,8 +12,11 @@ const { createDrcCatch } = require('./drc-catch');
 const { checkPushAuth, checkPushToken, logPushIn, oneLine, pushSummary } = require('./drc-push-in');
 
 // Headers for pages that show stored text: scripts are blocked, so only the page's own style runs.
+// They are shown inside the app's own preview modal (an iframe), so framing by our own site
+// is allowed here (SAMEORIGIN / frame-ancestors 'self'); every other page keeps X-Frame-Options: DENY.
 const DISPLAY_HEADERS = {
-  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+  'X-Frame-Options': 'SAMEORIGIN',
   'Cache-Control': 'no-store',
 };
 
