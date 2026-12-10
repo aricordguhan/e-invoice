@@ -720,11 +720,11 @@ async function viewUpload() {
             <span class="muted" id="selectedFileInfo">No file selected</span>
             <button type="button" class="btn primary hidden" id="finalSubBtn">Final Submission</button>
           </div>
+          <div id="upResult"></div>
           <p class="muted">Excel: use the <a href="/samples/invoices-template.xlsx" download>invoices-template.xlsx</a> layout (one row per invoice line; rows with the same document number form one invoice). Save as .xlsx; macro files (.xlsm) and old .xls files are rejected. The file is checked completely before anything is imported.</p>
           <p class="muted">XML files must be UBL 2.1 (Peppol BIS 3.0, PINT AE, ZATCA): one Invoice, CreditNote or DebitNote, or a wrapper element holding several. The country is taken from the seller's address.</p>
           <p class="muted">Samples: <a href="/samples/invoices.json" download>invoices.json</a> (all countries and outcomes) · <a href="/samples/invoices.csv" download>invoices.csv</a> (one row per line) · <a href="/samples/invoices.xml" download>invoices.xml</a> (UBL: UAE and Germany)</p>
         </div>` : '<p class="muted">Uploading requires the operator role.</p>'}
-        <div id="upResult"></div>
       </div>
       <div class="card">
         <h2>Real-time API</h2>
@@ -759,26 +759,39 @@ curl ${esc(location.origin)}/api/v1/documents/&lt;id&gt; -H "X-API-Key: &lt;key&
     </div>`;
   if (!can('operator')) return;
   const drop = $('#drop');
+  // Every write to the message panel goes through here, so the panel (right below
+  // the upload controls) is scrolled into view whenever it changes.
+  const putResult = (html) => {
+    const el = $('#upResult');
+    if (!el) return; // the user left the Ingest page while the upload was running
+    el.innerHTML = html;
+    el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
   // One message panel (#upResult): green summary, or a red list of every problem.
   const showProblems = (problems, title) => {
-    $('#upResult').innerHTML = `<div class="check-panel check-error" role="alert">
+    putResult(`<div class="check-panel check-error" role="alert">
       <strong>${esc(title)}</strong>
-      <ol>${problems.map((p) => `<li>${esc(p.text || p.message || '')}</li>`).join('')}</ol></div>`;
+      <ol>${problems.map((p) => `<li>${esc(p.text || p.message || '')}</li>`).join('')}</ol></div>`);
   };
+  // Returns the numbers it shows, so the toast after Final Submission uses the same ones.
   const renderBatch = (r) => {
     const bad = r.results.filter((x) => !x.ok || x.status === 'VALIDATION_FAILED').length;
+    const totals = { count: r.count, valid: r.count - bad, bad };
     const check = r.check ? `<div class="check-panel check-ok" role="status"><strong>File is OK: ${r.check.invoices} invoices, ${r.check.lines} lines</strong></div>` : '';
-    $('#upResult').innerHTML = `${check}
-        <h3 style="margin-top:14px">Batch <span class="mono">${esc(r.batchId)}</span>: ${r.count} documents, ${r.count - bad} valid, ${bad} need attention</h3>
+    putResult(`${check}
+        <h3 style="margin-top:14px">Batch <span class="mono">${esc(r.batchId)}</span>: ${totals.count} documents, ${totals.valid} valid, ${totals.bad} need attention</h3>
         <p><a href="#cockpit?batchId=${esc(r.batchId)}">Open this batch in the cockpit</a></p>
         <div class="table-wrap"><table><thead><tr><th>Document</th><th>Result</th><th>Details</th></tr></thead><tbody>
         ${r.results.map((x) => `<tr><td class="mono">${esc(x.docNumber || '')}</td><td>${x.ok ? pill(x.status) : '<span class="sev-error">Refused</span>'}</td>
           <td class="wrap">${x.ok ? esc((x.messages || []).filter((m) => m.severity === 'error').map((m) => m.message).join('; ')) + (x.replaced ? ' (replaced earlier version)' : '') : esc(x.error)}</td></tr>`).join('')}
-        </tbody></table></div>`;
+        </tbody></table></div>`);
+    return totals;
   };
+  // handle / handleXlsx resolve to an outcome for the toast:
+  // { totals } on success, { network: true }, { session: true } or { reason } on failure.
   const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   const handleXlsx = async (file) => {
-    $('#upResult').innerHTML = '<p class="muted">Checking the file…</p>';
+    putResult('<p class="muted">Checking the file…</p>');
     let res;
     try {
       res = await fetch('/api/batches/xlsx', {
@@ -786,30 +799,50 @@ curl ${esc(location.origin)}/api/v1/documents/&lt;id&gt; -H "X-API-Key: &lt;key&
         headers: { 'X-Requested-With': 'edoc-ui', 'Content-Type': XLSX_MIME, 'X-Source-System': $('#upSource').value, 'X-File-Name': encodeURIComponent(file.name) },
         body: file,
       });
-    } catch (e) { return showProblems([{ text: e.message }], 'Could not reach the server. Nothing was imported.'); }
-    if (res.status === 401) { showLogin(); return; }
+    } catch (e) {
+      showProblems([{ text: e.message }], 'Could not reach the server. Nothing was imported.');
+      return { network: true };
+    }
+    if (res.status === 401) { showLogin(); return { session: true }; }
     const data = await res.json().catch(() => ({}));
     if (res.status === 422) {
       const n = (data.problems || []).length;
-      return showProblems(data.problems || [], `The file has ${n} problem${n === 1 ? '' : 's'}. Nothing was imported. Fix ${n === 1 ? 'it' : 'them'} and upload again.`);
+      showProblems(data.problems || [], `The file has ${n} problem${n === 1 ? '' : 's'}. Nothing was imported. Fix ${n === 1 ? 'it' : 'them'} and upload again.`);
+      return { reason: `the file has ${n} problem${n === 1 ? '' : 's'}` };
     }
-    if (!res.ok) return showProblems([{ text: data.error || `HTTP ${res.status}` }], 'The file was not imported.');
-    renderBatch(data);
+    if (!res.ok) {
+      showProblems([{ text: data.error || `HTTP ${res.status}` }], 'The file was not imported.');
+      return { reason: data.error || `HTTP ${res.status}` };
+    }
+    return { totals: renderBatch(data) };
   };
   const handle = async (file) => {
-    if (!file) return;
+    if (!file) return null;
     if (/\.(xlsm|xls|xlsb)$/i.test(file.name)) {
-      return showProblems([{ text: `'${file.name}' is not accepted. Save it as Excel Workbook (.xlsx) without macros.` }], 'The file was not imported.');
+      showProblems([{ text: `'${file.name}' is not accepted. Save it as Excel Workbook (.xlsx) without macros.` }], 'The file was not imported.');
+      return { reason: 'this file type is not accepted' };
     }
     if (/\.xlsx$/i.test(file.name)) return handleXlsx(file);
     const content = await file.text();
     const format = /\.csv$/i.test(file.name) || file.type === 'text/csv' ? 'csv'
       : /\.xml$/i.test(file.name) || /\bxml\b/.test(file.type) ? 'xml' : 'json';
-    $('#upResult').innerHTML = '<p class="muted">Processing…</p>';
+    putResult('<p class="muted">Processing…</p>');
+    let r;
     try {
-      const r = await api('/api/batches', { method: 'POST', body: { sourceSystem: $('#upSource').value, fileName: file.name, format, content } });
-      renderBatch(r);
-    } catch (e) { $('#upResult').innerHTML = `<p class="error-text">${esc(e.message)}</p>`; }
+      r = await api('/api/batches', { method: 'POST', body: { sourceSystem: $('#upSource').value, fileName: file.name, format, content } });
+    } catch (e) {
+      putResult(`<p class="error-text">${esc(e.message)}</p>`);
+      // fetch() rejects with a TypeError only when the request never reached the server.
+      if (e instanceof TypeError) return { network: true };
+      if (e.message === 'Session expired') return { session: true };
+      return { reason: e.message };
+    }
+    return { totals: renderBatch(r) };
+  };
+  // "Upload failed: <short reason>. See the details below." — one sentence, never "..".
+  const shortReason = (s) => {
+    const t = String(s || 'unknown error').trim().replace(/[.\s]+$/, '');
+    return t.length > 120 ? `${t.slice(0, 117)}…` : t;
   };
   // File chosen in the UI, held until the user clicks "Final Submission".
   let pendingUploadFile = null;
@@ -832,8 +865,41 @@ curl ${esc(location.origin)}/api/v1/documents/&lt;id&gt; -H "X-API-Key: &lt;key&
     drop.classList.remove('over');
     setPendingFile(e.dataTransfer.files[0]);
   });
-  $('#finalSubBtn')?.addEventListener('click', () => {
-    if (pendingUploadFile) handle(pendingUploadFile);
+  $('#finalSubBtn')?.addEventListener('click', async () => {
+    const file = pendingUploadFile;
+    if (!file) return;
+    const btn = $('#finalSubBtn');
+    const info = $('#selectedFileInfo');
+    btn.disabled = true; // a disabled button fires no clicks, so no double submission
+    btn.textContent = 'Submitting…';
+    let out;
+    try {
+      out = await handle(file);
+    } catch (e) { // e.g. the file could not be read
+      putResult(`<p class="error-text">${esc(e.message)}</p>`);
+      out = { reason: e.message };
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Final Submission';
+    }
+    if (!out) return;
+    if (out.totals) {
+      const { count, valid, bad } = out.totals;
+      toast(`Uploaded ${file.name}: ${count} documents, ${valid} valid, ${bad} need attention`);
+      // Clear the selection so the same file is not submitted twice by mistake,
+      // unless the user already picked another file while this one was uploading.
+      if (pendingUploadFile === file) {
+        pendingUploadFile = null;
+        btn.classList.add('hidden');
+        info.textContent = `Uploaded: ${file.name}`;
+      }
+    } else if (out.network) {
+      toast('Could not reach the server. Nothing was imported.', true);
+    } else if (out.session) {
+      toast('Session expired. Nothing was imported.', true);
+    } else {
+      toast(`Upload failed: ${shortReason(out.reason)}. See the details below.`, true);
+    }
   });
 }
 

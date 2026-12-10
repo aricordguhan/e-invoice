@@ -188,6 +188,7 @@ pre.code { background: var(--surface-2); border: 1px solid var(--border); border
 .dropzone.over { border-color: var(--primary); }
 
 /* Upload check panel: one container, green summary or red list of problems */
+#upResult:empty { display: none; } /* no extra grid gap before anything is shown */
 .check-panel { border-radius: var(--radius); padding: 12px 14px; margin: 8px 0; border: 1px solid var(--border); background: var(--surface-2); }
 .check-panel strong { display: block; margin-bottom: 6px; }
 .check-panel ol { margin: 0; padding-left: 20px; }
